@@ -2,11 +2,12 @@
 
 import re
 import urllib.parse
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from decimal import Decimal, InvalidOperation
 
 import media_refs
 import model_config
+import user_defaults
 
 
 # Preset voices are words ("eve"); custom-voice ids are 8-char lowercase
@@ -309,6 +310,34 @@ def parse_generation_form(request: dict) -> ParsedCommand:
         video_op=request.get("video_op"), video_source_url=request.get("video_url"),
         voices=request.get("voices", []),
     )
+
+
+def apply_defaults(parsed: ParsedCommand, saved: dict, *, has_references: bool = False) -> ParsedCommand:
+    """Fill generation options a command left unset from the user's saved defaults.
+
+    Explicit options win, then saved defaults, then service defaults. A default
+    is skipped where the chosen provider or operation cannot use it, so defaults
+    never turn a valid command into an error. Form submissions skip this step:
+    the form shows saved defaults, so everything it sends was chosen explicitly.
+    """
+    backend = parsed.backend_override or saved.get(f"{parsed.mode}_backend")
+    changes = {"backend_override": backend}
+    backend = backend or user_defaults.service_default(f"{parsed.mode}_backend")
+    # -s and -t are the only search flags, so "auto" means the command chose
+    # neither. Emoji and Bufo replies already have search off.
+    if parsed.mode == "text" and parsed.search_mode == "auto":
+        # Gemini cannot search in Slack; like the form, an unchosen mode turns off.
+        changes["search_mode"] = "off" if backend == "gemini" else saved.get("text_search", "auto")
+    if parsed.mode == "video" and backend in ("grok", "gemini"):
+        duration = saved.get(f"{backend}_video_duration")
+        if not parsed.video_duration and duration:
+            # Grok's reference-to-video limit; the form also caps loose references here.
+            limit = 10 if backend == "grok" and has_references else 15
+            changes["video_duration"] = min(int(duration), limit)
+        # Grok edits and extensions follow the source clip's resolution.
+        if not parsed.video_resolution and backend == "grok" and not parsed.video_op:
+            changes["video_resolution"] = saved.get("video_resolution")
+    return replace(parsed, **changes)
 
 
 def split_brackets(text: str) -> tuple[str, str]:

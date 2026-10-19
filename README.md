@@ -10,6 +10,7 @@ slash-command payloads to the `/ai-slop` HTTP route during deployment.
 - `/slop-bot` — open the Text / Image / Video generation form
 - `/slop-bot --modal [flags] [prompt]` — open the form with options and a prompt pre-filled
 - `/slop-bot --help` — show the command reference
+- `/slop-bot --defaults` — view and set your default providers, web search, video lengths, and resolution
 - `/slop-bot <prompt>` — text response with automatic web search when useful (default: OpenAI)
 - `/slop-bot -s <prompt>` — require a web lookup with source links
 - `/slop-bot -t <prompt>` — answer without web search
@@ -19,7 +20,7 @@ slash-command payloads to the `/ai-slop` HTTP route during deployment.
 - `/slop-bot -bufo <prompt>` or `/slop-bot --bufo <prompt>` — sentiment-analyzed bufo-emoji-only rewriting sourced from bufopedia.com
 - `/slop-bot -p <prompt>` — potato mode
 - `/slop-bot -b grok <prompt>` — text with a specific backend
-- `/slop-bot -b gemini -t <prompt>` — Gemini text without web search
+- `/slop-bot -b gemini <prompt>` — Gemini text (no web search)
 - `/slop-bot -i -b openai <prompt>` — image with a specific backend
 - `/slop-bot -v -b grok <prompt>` — video with a specific backend
 - `/slop-bot -v -b gemini <prompt>` — video with Veo (native audio/dialogue)
@@ -32,7 +33,8 @@ and **Video** buttons. `/slop-bot -i` and `/slop-bot -v` open the corresponding
 form; existing `--upload` and bare image `--edit` commands use the same modal.
 Direct commands with prompts still generate immediately. Use `--modal` to
 review a pre-filled request first, for example
-`/slop-bot --modal -v 6 -b grok -r 720 a corgi surfing`.
+`/slop-bot --modal -v 6 -b grok -r 720 a corgi surfing`. The form starts from
+your [personal defaults](#personal-defaults); pre-filled flags replace them.
 
 | Type | Controls |
 |---|---|
@@ -61,16 +63,52 @@ uses the normal balance checks, usage tracking, output posting, and text
 conversation buttons. This uses the existing Slack interactivity URL and scopes;
 no new Slack app configuration is required.
 
+### Personal defaults
+
+Run `/slop-bot --defaults` to view and change your own defaults. The form shows
+each setting's current value; choose **Service default** to clear one. Saving
+shows a summary of every setting as it now resolves.
+
+| Type | Defaults |
+|---|---|
+| Text | Provider, web search (Auto, Required, Off) |
+| Image | Provider |
+| Video | Provider, Grok duration (1–15 seconds), Veo duration (4, 6, or 8 seconds), Grok resolution |
+
+Each setting resolves in one order: an option chosen in the command or the
+generation form, then your saved default, then the service default (for
+example `TEXT_BACKEND` or `VIDEO_RESOLUTION`). The generation form opens with
+your defaults selected, so it submits what it shows. Commands fill only what
+they leave unset: with a saved Grok default of 6 seconds at 480p,
+`/slop-bot -v a corgi surfing` renders 6 seconds at 480p and is billed at the
+480p rate, while `/slop-bot -v 10 -r 720 a corgi surfing` uses 10 seconds at 720p.
+
+Defaults are skipped where they cannot apply, so a default alone never causes an
+error. The web search default does not apply to Gemini, emoji, or Bufo replies.
+The resolution default is not used for Veo or for video edits and extensions.
+A saved Grok duration over 10 seconds becomes 10 for loose references. Explicit
+options are still checked against the provider: with a saved Veo default,
+`/slop-bot -v -r 720 a corgi` asks you to add `-b grok`.
+
+Defaults are stored per Slack username in the DynamoDB table named by
+`USER_DEFAULTS_TABLE_NAME` and apply to the next command or form. Continue
+conversations keep their first turn's settings. Without the table, `--defaults`
+reports that defaults are not set up and every request uses service defaults.
+If saved defaults cannot be read, generation commands stop with an error rather
+than use a provider, length, or resolution you did not choose; account commands
+such as `-u` and `-pay` are unaffected. The generation form instead opens with
+service defaults and says so.
+
 ### Flags
 
 Flags can appear in any order unless a flag consumes the next value.
 
 - `-i` — image generation.
-- `-v [seconds]` — video generation. Grok defaults to 10 seconds and supports up to 15 seconds; Grok reference-to-video supports up to 10 seconds. Veo (`-b gemini`) supports 4, 6, or 8 seconds and snaps other requested durations to the nearest supported value.
+- `-v [seconds]` — video generation. Without seconds, your saved default for the provider applies; otherwise Grok uses 10 seconds and Veo 8. Grok supports up to 15 seconds; Grok reference-to-video supports up to 10 seconds. Veo (`-b gemini`) supports 4, 6, or 8 seconds and snaps other requested durations to the nearest supported value.
 - `-e` — emoji-only response.
 - `-bufo`, `--bufo` — sentiment-analyzed bufo-emoji-only rewriting sourced from bufopedia.com.
 - `-p` — potato mode.
-- `-b <backend>` — override the backend for the selected mode.
+- `-b <backend>` — override your default backend for the selected mode.
 - `-s`, `--search` — require a successful web lookup before answering.
 - `-t`, `--no-search` — disable web search. Cannot be combined with `-s`.
 - `-u`, `--usage` — show your usage stats and credit balance.
@@ -78,6 +116,7 @@ Flags can appear in any order unless a flag consumes the next value.
 - `-pay <amount>`, `--pay <amount>` — keep the existing immediate credit and Venmo payment link until live PayPal is explicitly enabled.
 - `-pay-test <amount>`, `--pay-test <amount>` — test the new PayPal checkout in Sandbox; no real money or spendable credits.
 - `--modal` — open the generation form, optionally pre-filled with flags and a prompt.
+- `--defaults` — open your personal defaults form. Other flags and text in the same command are ignored.
 - `--upload` — open the generation form; combine with `-i` or `-v` to choose the type.
 - `--edit <image-url>` — edit an image from a URL; with `-i --edit` and no URL, open the upload modal for an uploaded image edit.
 - `--ref <image-url>` — add an image reference. Repeat for multiple references.
@@ -119,17 +158,20 @@ Ordinary text replies offer the model hosted web search. It can answer stable
 knowledge, creative writing, and casual conversation directly, while looking up
 current facts and recommendations. `-s` requires a successful lookup; if it fails
 or the provider skips it, the bot reports an error rather than presenting an
-unsearched answer. `-t` makes no search calls. Emoji-only, Bufo, and payment-reminder
-replies also run without search; `-s` is rejected with emoji/Bufo modes. The search
-flags are text-only and are rejected with image/video generation.
+unsearched answer. `-t` makes no search calls. Without `-s` or `-t`, your saved
+web search default applies (Auto unless you change it). Emoji-only, Bufo, Gemini,
+and payment-reminder replies also run without search; `-s` is rejected with
+emoji/Bufo modes. The search flags are text-only and are rejected with
+image/video generation.
 
 Claude, OpenAI, and Grok use their own hosted search tools and existing API keys.
-OpenAI is the default text backend. Gemini currently requires `-b gemini -t`:
-Google's native grounding requires its Search Suggestions widget, which Slack
-cannot render. See [Google's display requirements](https://ai.google.dev/gemini-api/docs/generate-content/google-search)
+OpenAI is the default text backend. Gemini replies never search, and `-s` with
+Gemini reports an error: Google's native grounding requires its Search
+Suggestions widget, which Slack cannot render. See [Google's display requirements](https://ai.google.dev/gemini-api/docs/generate-content/google-search)
 and [grounding terms](https://ai.google.dev/gemini-api/terms#grounding-with-google-search).
 Deployments explicitly setting `TEXT_BACKEND=gemini` should change it to
-`openai` to enable automatic search for ordinary commands.
+`openai` to enable automatic search for ordinary commands; users who prefer
+Gemini can choose it with `/slop-bot --defaults`.
 
 Provider citation metadata becomes clickable inline links and a Sources list in
 Slack. Costs are not shown in answers. The stored conversation keeps the answer
@@ -223,7 +265,8 @@ a trailing `p`:
 /slop-bot -v -r 720 a corgi surfing
 ```
 
-`-r` overrides the deployment-wide `VIDEO_RESOLUTION` default. xAI caps
+`-r` overrides your saved default and the deployment-wide `VIDEO_RESOLUTION`
+default. xAI caps
 reference-guided generation at 720p, so requests using reference images or
 voices are clamped to 720p automatically even when `-r 1080` is passed.
 
@@ -528,14 +571,14 @@ is promotional through at least November 21, 2026; recheck rates on later review
 ### Bot Lambda
 | Variable | Default | Purpose |
 |---|---|---|
-| `TEXT_BACKEND` | `openai` | Default text provider |
-| `IMAGE_BACKEND` | `grok` | Default image provider |
-| `VIDEO_BACKEND` | `grok` | Default video provider |
+| `TEXT_BACKEND` | `openai` | Service-default text provider; users can save their own |
+| `IMAGE_BACKEND` | `grok` | Service-default image provider; users can save their own |
+| `VIDEO_BACKEND` | `grok` | Service-default video provider; users can save their own |
 | `TEXT_MODEL` | backend default | Text model override for the selected text backend |
 | `IMAGE_MODEL` | backend default | Image model override for the selected image backend |
 | `VIDEO_MODEL` | backend default | Video model override for the selected video backend |
-| `VIDEO_DURATION` | Grok `10`, Gemini `8` | Default video length when `-v` does not include seconds |
-| `VIDEO_RESOLUTION` | `1080p` | Default Grok output resolution (`480p`, `720p`, `1080p`) when `-r` is not given; clamped to `720p` when references or voices are used |
+| `VIDEO_DURATION` | Grok `10`, Gemini `8` | Service-default video length when neither `-v` nor the user's saved default sets one |
+| `VIDEO_RESOLUTION` | `1080p` | Default Grok output resolution (`480p`, `720p`, `1080p`) when `-r` is not given; clamped to `720p` when references or voices are used; a user's saved default takes precedence |
 | `ANTHROPIC_API_KEY` | — | Required if using anthropic backend |
 | `GOOGLE_API_KEY` | — | Required if using gemini backends |
 | `GROK_IMAGE_EDIT_TIMEOUT_SECONDS` | `180` | Timeout for Grok image edit requests |
@@ -548,6 +591,7 @@ is promotional through at least November 21, 2026; recheck rates on later review
 | `USAGE_TABLE_NAME` | `ai-slop-usage` | DynamoDB usage table for request records, usage summaries, balances, and audit CLI |
 | `LEDGER_TABLE_NAME` | `ai-slop-ledger` | DynamoDB credit ledger table for payments and admin adjustments |
 | `CONVERSATIONS_TABLE_NAME` | unset | DynamoDB table for Continue-button conversations; replies have no button when unset |
+| `USER_DEFAULTS_TABLE_NAME` | unset | DynamoDB table of saved personal defaults (`ai-slop-user-defaults` in Terraform); service defaults apply to everyone when unset |
 | `VENMO_USERNAME` | `Saxon-Parker` | Venmo username for the existing -pay flow; verified checkout uses the configured PayPal merchant account |
 | `ADMIN_USERS` | `saxon` | Comma-separated Slack usernames allowed to use budget admin commands |
 | `REFERENCE_IMAGE_MAX_BYTES` | `20971520` | Maximum reference image size before normalization |
@@ -559,7 +603,8 @@ is promotional through at least November 21, 2026; recheck rates on later review
 |---|---|
 | `AI_SLOP_SNS_TOPIC` | SNS topic ARN |
 | `SLACK_BOT_TOKEN` | Slack Web API token for opening and updating upload modals |
-| `TEXT_BACKEND`, `IMAGE_BACKEND`, `VIDEO_BACKEND` | Initial provider selections in the generation form; Terraform supplies the same defaults as the bot |
+| `TEXT_BACKEND`, `IMAGE_BACKEND`, `VIDEO_BACKEND` | Service-default providers in the generation and defaults forms; Terraform supplies the same defaults as the bot |
+| `USER_DEFAULTS_TABLE_NAME` | Table the generation form reads saved defaults from and the `--defaults` form saves to; `--defaults` is unavailable when unset |
 
 ## Build
 

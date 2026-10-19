@@ -20,6 +20,7 @@ import prompts
 import providers
 import slack
 import usage
+import user_defaults
 import web_search
 
 
@@ -86,6 +87,11 @@ def ai_slop_bot(event, _):
                 video_op=payload_source_video.role,
                 video_source_url=None,
             )
+        source_ref, reference_refs = _collect_media_references(parsed, payload_references)
+        if source != "generation_modal" and _requests_generation(parsed):
+            # Before validation, so a saved provider gets the same checks as -b.
+            parsed = parsing.apply_defaults(parsed, user_defaults.load(user),
+                                            has_references=bool(reference_refs))
         bufo_error = _validate_bufo_mode(parsed)
         if parsed.search_error:
             slack.post_ephemeral(response_url, parsed.search_error)
@@ -97,7 +103,6 @@ def ai_slop_bot(event, _):
         if resolution_error:
             slack.post_ephemeral(response_url, resolution_error)
             return
-        source_ref, reference_refs = _collect_media_references(parsed, payload_references)
         validation_error = _validate_media_references(parsed, source_ref, reference_refs)
         if validation_error:
             slack.post_ephemeral(response_url, validation_error)
@@ -593,6 +598,13 @@ def _collect_media_references(parsed, payload_references: list[media_refs.Refere
     return source_ref, references
 
 
+def _requests_generation(parsed) -> bool:
+    """Account commands skip saved defaults, so they work even if that table cannot be read."""
+    return not (parsed.usage or parsed.gallery or parsed.report or parsed.upload_requested
+                or parsed.pay_amount is not None or parsed.pay_test_amount is not None
+                or parsed.credit_target is not None)
+
+
 def _validate_bufo_mode(parsed) -> str | None:
     """Return a user-facing error when bufo mode is combined with non-text modes."""
     if not parsed.bufo_mode:
@@ -678,6 +690,7 @@ def main():
             print(summary)
         return
 
+    parsed = parsing.apply_defaults(parsed, {}, has_references=bool(parsed.reference_images))
     bufo_error = _validate_bufo_mode(parsed)
     if parsed.search_error:
         raise SystemExit(parsed.search_error)

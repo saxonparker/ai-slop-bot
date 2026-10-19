@@ -101,6 +101,7 @@ resource "aws_lambda_function" "dispatch" {
       IMAGE_BACKEND           = var.image_backend
       VIDEO_BACKEND           = var.video_backend
       HALL_OF_FAME_TABLE_NAME  = aws_dynamodb_table.hall_of_fame.name
+      USER_DEFAULTS_TABLE_NAME = aws_dynamodb_table.user_defaults.name
       SLACK_BOT_TOKEN          = var.slack_bot_token
       SLACK_SIGNING_SECRET     = var.slack_signing_secret
       SLACK_SIGNATURE_REQUIRED = tostring(var.paypal_live_enabled)
@@ -145,6 +146,7 @@ resource "aws_lambda_function" "bot" {
       USAGE_TABLE_NAME                = aws_dynamodb_table.usage.name
       LEDGER_TABLE_NAME               = aws_dynamodb_table.ledger.name
       CONVERSATIONS_TABLE_NAME        = aws_dynamodb_table.conversations.name
+      USER_DEFAULTS_TABLE_NAME        = aws_dynamodb_table.user_defaults.name
       HALL_OF_FAME_TABLE_NAME         = aws_dynamodb_table.hall_of_fame.name
       GALLERY_MEDIA_TABLE_NAME        = aws_dynamodb_table.gallery_media.name
       VENMO_USERNAME                  = var.venmo_username

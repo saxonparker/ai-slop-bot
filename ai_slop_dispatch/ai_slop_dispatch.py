@@ -20,6 +20,7 @@ import urllib.request
 import boto3
 import generation_modal
 import hall_of_fame
+import user_defaults
 
 
 CANONICAL_SLASH_COMMAND = "/slop-bot"
@@ -37,6 +38,8 @@ HELP_TEXT = f"""*slop-bot* — AI text, image, and video generation
   `{CANONICAL_SLASH_COMMAND}` — open the Text / Image / Video generation form
   `{CANONICAL_SLASH_COMMAND} --modal [flags] [prompt]` — open the form with your choices pre-filled
   `{CANONICAL_SLASH_COMMAND} --help` — show this command reference
+  `{CANONICAL_SLASH_COMMAND} --defaults` — view and set your default providers, web search, video length, and resolution
+    Options you choose in a command or the form win, then your defaults, then the service defaults.
   `{CANONICAL_SLASH_COMMAND} <prompt>` — text response
   `{CANONICAL_SLASH_COMMAND} -i <prompt>` — image generation
   `{CANONICAL_SLASH_COMMAND} -v [seconds] <prompt>` — video generation
@@ -47,7 +50,7 @@ HELP_TEXT = f"""*slop-bot* — AI text, image, and video generation
   `{CANONICAL_SLASH_COMMAND} -b <backend> <prompt>` — use a specific backend
   `{CANONICAL_SLASH_COMMAND} -s <prompt>` — require a web lookup with source links
   `{CANONICAL_SLASH_COMMAND} -t <prompt>` — answer without web search
-  Text replies use OpenAI by default and search automatically when useful. Search is also supported by Grok and Claude; use `-b gemini -t` for Gemini.
+  Text replies use OpenAI by default and search automatically when useful. Search is also supported by Grok and Claude; Gemini replies do not search.
   Every text reply has a *Continue* button — click it to add a follow-up turn. Anyone can continue and pays for their own turns; `-p`, `-e`, `-b`, and the search mode from the first prompt carry over (`-bufo` is single-shot).
   `{CANONICAL_SLASH_COMMAND} -u` or `{CANONICAL_SLASH_COMMAND} --usage` — show your usage stats and credit balance
   `{CANONICAL_SLASH_COMMAND} -g` or `{CANONICAL_SLASH_COMMAND} --gallery` — show the AI Slop Gallery link
@@ -101,7 +104,7 @@ HELP_TEXT = f"""*slop-bot* — AI text, image, and video generation
   `{CANONICAL_SLASH_COMMAND} what's the capital of France? ]asking for a friend[` — text in reverse `]brackets[` is shown in the channel but not sent to the AI
 
 *Backends:*
-  Text: `openai` (default), `grok`, `anthropic`, `gemini` (use `-t`)
+  Text: `openai` (default), `grok`, `anthropic`, `gemini` (no web search)
   Image: `grok` (default), `gemini`, `openai`
   Video: `grok` (default), `gemini` (Veo 3.1)"""
 
@@ -116,6 +119,7 @@ _LONG_FLAGS = {
     "--pay-test",
     "--upload",
     "--modal",
+    "--defaults",
     "--edit",
     "--edit-video",
     "--extend-video",
@@ -198,14 +202,22 @@ def _handle_slash_command(event):
     prompt = params.get("text", "").strip()
     if prompt.strip() in ("-h", "--help", "help"):
         return _json_response(HELP_TEXT)
+    if any(_normalize_flag_token(token) == "--defaults" for token in prompt.split()):
+        return _open_defaults_form(params)
     if (not prompt or prompt in ("-i", "-v") or _is_upload_request(prompt)
             or any(_normalize_flag_token(token) == "--modal" for token in prompt.split())):
         if not params.get("trigger_id"):
             return _json_response("Slack did not include a trigger_id; run /slop-bot again to open the form.")
         options = generation_modal.command_options(prompt, _normalize_flag_token)
+        try:
+            saved, notice = user_defaults.load(params.get("user_name", "")), ""
+        except RuntimeError:
+            # The form shows every value it will submit, so service defaults are safe here.
+            traceback.print_exc()
+            saved, notice = {}, "Your saved defaults could not be loaded, so this form shows service defaults."
         _slack_api_post("views.open", {
             "trigger_id": params["trigger_id"],
-            "view": generation_modal.initial_view(params, options),
+            "view": generation_modal.initial_view(params, options, saved=saved, notice=notice),
         })
         return _json_payload({})
     user = params["user_name"]
@@ -221,6 +233,41 @@ def _handle_slash_command(event):
     }
     _publish(message)
     return _json_response(f'Processing prompt "{prompt}"...')
+
+
+def _open_defaults_form(params):
+    """Show the user's saved defaults in a form that saves directly from dispatch."""
+    if not user_defaults.is_enabled():
+        return _json_response("Personal defaults are not set up for this slop-bot deployment.")
+    if not params.get("trigger_id"):
+        return _json_response("Slack did not include a trigger_id; run /slop-bot --defaults again.")
+    user = params.get("user_name", "")
+    try:
+        saved = user_defaults.load(user)
+    except RuntimeError:
+        # Saving a form opened without them would erase the user's saved defaults.
+        traceback.print_exc()
+        return _json_response("Could not load your defaults. Please run /slop-bot --defaults again.")
+    _slack_api_post("views.open", {
+        "trigger_id": params["trigger_id"],
+        "view": generation_modal.defaults_view(user, saved),
+    })
+    return _json_payload({})
+
+
+def _handle_defaults_submission(view):
+    """Save the defaults form, keeping it open with an error if validation or the write fails."""
+    errors, user, saved = generation_modal.defaults_submission(view)
+    if not errors:
+        try:
+            user_defaults.save(user, saved)
+        except Exception:  # pylint: disable=broad-except
+            traceback.print_exc()
+            first_input = next(block["block_id"] for block in view["blocks"] if block["type"] == "input")
+            errors = {first_input: "Could not save your defaults. Please try Save again."}
+    if errors:
+        return _json_payload({"response_action": "errors", "errors": errors})
+    return _json_payload({"response_action": "update", "view": generation_modal.defaults_saved_view(saved)})
 
 
 def _handle_interaction(event):
@@ -248,6 +295,8 @@ def _handle_interaction(event):
     view = payload.get("view") or {}
     if view.get("callback_id") == "ai_slop_continue":
         return _handle_continue_submission(payload, view)
+    if view.get("callback_id") == generation_modal.DEFAULTS_CALLBACK_ID:
+        return _handle_defaults_submission(view)
     if view.get("callback_id") == generation_modal.CALLBACK_ID:
         errors, message = generation_modal.submission(view)
         if errors:

@@ -1,24 +1,33 @@
-"""Unified Slack generation form. Only stdlib dependencies belong in dispatch.
+"""Unified Slack generation form and the per-user defaults form.
 
-The prompt stays in a stable Slack input. Compact private metadata retains each
-mode's settings and uploaded file IDs across view updates. File inputs cannot be
-prefilled, so retained uploads are shown as removable selections instead.
+Only stdlib dependencies belong in dispatch. The prompt stays in a stable Slack
+input. Compact private metadata retains each mode's settings and uploaded file
+IDs across view updates. File inputs cannot be prefilled, so retained uploads
+are shown as removable selections instead. Settings start from the user's saved
+defaults (user_defaults), then the service defaults.
 """
 
 import copy
 import json
-import os
 import re
 import time
 import urllib.parse
 
+import user_defaults
+
 
 CALLBACK_ID = "ai_slop_generate"
+DEFAULTS_CALLBACK_ID = "ai_slop_defaults"
 MAX_AGE_SECONDS = 25 * 60
 BACKENDS = {
     "text": {"openai": "OpenAI", "grok": "Grok", "anthropic": "Claude", "gemini": "Gemini"},
     "image": {"grok": "Grok", "gemini": "Gemini", "openai": "OpenAI"},
     "video": {"grok": "Grok", "gemini": "Gemini / Veo"},
+}
+SEARCH_MODES = {"auto": "Auto", "required": "Required", "off": "Off"}
+RESOLUTIONS = {
+    "480p": "480p — $0.08 / second", "720p": "720p — $0.14 / second",
+    "1080p": "1080p — $0.25 / second",
 }
 PRESET_VOICES = {
     "altair": "M", "ara": "F", "atlas": "M", "aurora": "F",
@@ -74,23 +83,28 @@ def _note(text):
     return {"type": "context", "elements": [_plain(text)]}
 
 
-def _defaults(mode):
-    backend = os.environ.get(f"{mode.upper()}_BACKEND", next(iter(BACKENDS[mode])))
-    if backend not in BACKENDS[mode]:
-        backend = next(iter(BACKENDS[mode]))
+def _duration(backend, saved):
+    """A provider's default video length: the user's saved default, then the service's."""
+    return user_defaults.resolve(f"{'gemini' if backend == 'gemini' else 'grok'}_video_duration", saved)
+
+
+def _defaults(mode, saved=None, backend=None):
+    """Starting settings for a mode, from the user's saved defaults, then the service's."""
+    saved = saved or {}
+    backend = backend or user_defaults.resolve(f"{mode}_backend", saved)
     return {
-        "backend": backend, "output": "normal", "search": "auto", "potato": [],
-        "image_op": "generate", "video_op": "generate", "role": "start",
-        "duration": "8" if backend == "gemini" else "10", "resolution": "1080p",
+        "backend": backend, "output": "normal", "search": user_defaults.resolve("text_search", saved),
+        "potato": [], "image_op": "generate", "video_op": "generate", "role": "start",
+        "duration": _duration(backend, saved), "resolution": user_defaults.resolve("video_resolution", saved),
         "urls": "", "video_url": "", "voices": [], "custom_voices": "",
         "images": [], "videos": [],
     }
 
 
-def _normalize(mode, draft):
+def _normalize(mode, draft, saved=None):
     """Adjust controls after changing provider or operation, before rendering."""
     if draft["backend"] not in BACKENDS[mode]:
-        draft["backend"] = _defaults(mode)["backend"]
+        draft["backend"] = _defaults(mode, saved)["backend"]
     if mode == "text" and (draft["backend"] == "gemini" or draft["output"] != "normal"):
         draft["search"] = "off"
     if mode == "video":
@@ -103,15 +117,16 @@ def _normalize(mode, draft):
         try:
             requested = int(draft["duration"])
         except ValueError:
-            requested = int(_defaults(mode)["duration"])
+            requested = int(_duration(draft["backend"], saved))
         draft["duration"] = str(min(durations, key=lambda value: abs(value - requested)))
 
 
-def initial_view(params, options=None):
-    """Open a form in the slash command's channel, with optional flag prefills."""
+def initial_view(params, options=None, *, saved=None, notice=""):
+    """Open a form in the slash command's channel; flag prefills beat saved defaults."""
     options = options or {}
+    saved = saved or {}
     mode = options.get("mode", "text")
-    draft = _defaults(mode)
+    draft = _defaults(mode, saved, options.get("backend"))
     draft.update({key: value for key, value in options.items() if key in FIELDS and value != ""})
     if draft["backend"] not in BACKENDS[mode]:
         raise ValueError(f"Choose a {mode} provider: {', '.join(BACKENDS[mode])}.")
@@ -121,7 +136,7 @@ def initial_view(params, options=None):
         raise ValueError("Choose at most 3 voices.")
     if len(options.get("prompt", "")) > 3000:
         raise ValueError("The generation form supports prompts up to 3,000 characters.")
-    _normalize(mode, draft)
+    _normalize(mode, draft, saved)
     metadata = {
         "mode": mode, "revision": 0, "opened_at": int(time.time()),
         "context": {key: params.get(key, "") for key in (
@@ -129,7 +144,10 @@ def initial_view(params, options=None):
         )},
         "drafts": {mode: draft},
     }
-    return build_view(metadata, options.get("prompt", ""))
+    if saved:
+        # Types opened later in this form start from the same saved defaults.
+        metadata["saved"] = saved
+    return build_view(metadata, options.get("prompt", ""), notice=notice)
 
 
 def build_view(metadata, prompt="", *, notice=""):
@@ -156,9 +174,7 @@ def build_view(metadata, prompt="", *, notice=""):
             "normal": "Text", "emoji": "Emoji only", "bufo": "Bufo emojis",
         }, draft["output"]), dynamic=True))
         if backend != "gemini" and draft["output"] == "normal":
-            blocks.append(_input(mode, "search", "Web search", _select("search", {
-                "auto": "Auto", "required": "Required", "off": "Off",
-            }, draft["search"])))
+            blocks.append(_input(mode, "search", "Web search", _select("search", SEARCH_MODES, draft["search"])))
         else:
             blocks.append(_note("Web search is off for Gemini and emoji responses."))
     elif mode == "image":
@@ -250,10 +266,7 @@ def _video_inputs(metadata):
         return blocks
     if grok:
         blocks.extend([
-            _input("video", "resolution", "Resolution", _select("resolution", {
-                "480p": "480p — $0.08 / second", "720p": "720p — $0.14 / second",
-                "1080p": "1080p — $0.25 / second",
-            }, draft["resolution"])),
+            _input("video", "resolution", "Resolution", _select("resolution", RESOLUTIONS, draft["resolution"])),
             _input("video", "role", "Use images as", _select("role", {
                 "start": "Start frame", "reference": "Loose references",
             }, draft["role"]), dynamic=True),
@@ -313,13 +326,19 @@ def _capture(view):
 
 def updated_view(view, actions):
     """Capture inputs before switching, retaining drafts without an external store."""
+    previous = json.loads(view["private_metadata"])["drafts"]
     metadata, prompt = _capture(view)
     for action in actions:
         if action["action_id"].startswith("mode_") and action.get("value") in BACKENDS:
             metadata["mode"] = action["value"]
     mode = metadata["mode"]
-    draft = metadata["drafts"].setdefault(mode, _defaults(mode))
-    _normalize(mode, draft)
+    saved = metadata.get("saved", {})
+    draft = metadata["drafts"].setdefault(mode, _defaults(mode, saved))
+    old_backend = previous.get(mode, {}).get("backend", draft["backend"])
+    if mode == "video" and old_backend != draft["backend"] and draft["duration"] == _duration(old_backend, saved):
+        # An untouched duration follows the new provider's default.
+        draft["duration"] = _duration(draft["backend"], saved)
+    _normalize(mode, draft, saved)
     metadata["revision"] += 1
     try:
         return build_view(metadata, prompt)
@@ -516,3 +535,73 @@ def command_options(prompt, normalize_flag):
     if options.get("resolution", "") in ("480", "720", "1080"):
         options["resolution"] += "p"
     return options
+
+
+SERVICE_DEFAULT = "service"
+# Defaults form sections: (heading, note, ((saved setting, label, choices), ...)).
+DEFAULT_SECTIONS = (
+    ("Text", "Web search is off for Gemini, emoji, and Bufo replies.", (
+        ("text_backend", "Provider", BACKENDS["text"]),
+        ("text_search", "Web search", SEARCH_MODES),
+    )),
+    ("Image", "", (
+        ("image_backend", "Provider", BACKENDS["image"]),
+    )),
+    ("Video", "Each duration applies to its provider. Grok resolution applies to new videos; "
+              "references and voices cap it at 720p, and loose references cap duration at 10 seconds.", (
+        ("video_backend", "Provider", BACKENDS["video"]),
+        ("grok_video_duration", "Grok duration", {str(seconds): f"{seconds} seconds" for seconds in range(1, 16)}),
+        ("gemini_video_duration", "Veo duration", {str(seconds): f"{seconds} seconds" for seconds in (4, 6, 8)}),
+        ("video_resolution", "Grok resolution", RESOLUTIONS),
+    )),
+)
+
+
+def defaults_view(user, saved):
+    """Show the user's saved defaults; each setting can return to the service default."""
+    blocks = [_note("Options you choose in a command or the generation form still win. "
+                    "Defaults are skipped where a provider or operation does not support them.")]
+    for heading, note, settings in DEFAULT_SECTIONS:
+        blocks.append({"type": "header", "text": _plain(heading)})
+        for key, label, choices in settings:
+            options = {SERVICE_DEFAULT: f"Service default ({choices[user_defaults.service_default(key)]})", **choices}
+            blocks.append(_input("defaults", key, label, _select(key, options, saved.get(key, SERVICE_DEFAULT))))
+        if note:
+            blocks.append(_note(note))
+    return {
+        "type": "modal", "callback_id": DEFAULTS_CALLBACK_ID, "title": _plain("Your slop-bot defaults"),
+        "submit": _plain("Save"), "close": _plain("Cancel"),
+        "private_metadata": json.dumps({"user": user}), "blocks": blocks,
+    }
+
+
+def defaults_submission(view):
+    """Validate the defaults form; return (errors, user, settings to save)."""
+    values = _values(view)
+    errors, saved = {}, {}
+    for _heading, _note_text, settings in DEFAULT_SECTIONS:
+        for key, _label, choices in settings:
+            selected = ((values.get(key) or {}).get("selected_option") or {}).get("value") or SERVICE_DEFAULT
+            if selected in choices:
+                saved[key] = selected
+            elif selected != SERVICE_DEFAULT:
+                errors[f"defaults_{key}_block"] = "Choose one of the listed options."
+    return errors, json.loads(view["private_metadata"])["user"], saved
+
+
+def defaults_saved_view(saved):
+    """Confirm a save by listing every setting as it now resolves."""
+    blocks = [{"type": "section", "text": {"type": "mrkdwn", "text": (
+        "*Saved.* New commands and generation forms use these defaults. "
+        "Run `/slop-bot --defaults` to change them.")}}]
+    for heading, _note_text, settings in DEFAULT_SECTIONS:
+        lines = [f"*{heading}*"]
+        for key, label, choices in settings:
+            value = saved.get(key)
+            lines.append(f"{label}: {choices[value]}" if value else
+                         f"{label}: {choices[user_defaults.service_default(key)]} _(service default)_")
+        blocks.append({"type": "section", "text": {"type": "mrkdwn", "text": "\n".join(lines)}})
+    return {
+        "type": "modal", "callback_id": DEFAULTS_CALLBACK_ID, "title": _plain("Your slop-bot defaults"),
+        "close": _plain("Done"), "blocks": blocks,
+    }

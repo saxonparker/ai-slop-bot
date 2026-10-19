@@ -304,3 +304,142 @@ def test_emoji_options_reach_parsed_command(output):
     if output == "emoji":
         assert "Respond only with emojis" in parsed.prompt_text
         assert "Respond only with emojis" not in parsed.display_text
+
+
+# ── saved defaults ───────────────────────────────────────────────────────────
+
+SAVED = {"text_backend": "grok", "text_search": "required", "image_backend": "openai",
+         "video_backend": "gemini", "grok_video_duration": "6", "gemini_video_duration": "4",
+         "video_resolution": "720p"}
+
+
+def initial(view, action):
+    return inputs(view)[action]["element"]["initial_option"]["value"]
+
+
+def test_form_starts_from_saved_defaults():
+    text = modal.initial_view(PARAMS, {"mode": "text"}, saved=SAVED)
+    assert (initial(text, "backend"), initial(text, "search")) == ("grok", "required")
+    video = modal.initial_view(PARAMS, {"mode": "video"}, saved=SAVED)
+    assert (initial(video, "backend"), initial(video, "duration")) == ("gemini", "4")
+    grok = modal.initial_view(PARAMS, {"mode": "video", "backend": "grok"}, saved=SAVED)
+    assert (initial(grok, "duration"), initial(grok, "resolution")) == ("6", "720p")
+    errors, message = modal.submission(filled(grok, prompt="a fox"))
+    assert not errors
+    assert (message["generation"]["duration"], message["generation"]["resolution"]) == (6, "720p")
+
+
+def test_command_prefills_beat_saved_defaults():
+    view = modal.initial_view(PARAMS, modal.command_options(
+        "--modal -v 12 -b grok -r 1080 -p a fox", ai_slop_dispatch._normalize_flag_token), saved=SAVED)
+    assert (initial(view, "backend"), initial(view, "duration"), initial(view, "resolution")) == ("grok", "12", "1080p")
+    text = modal.initial_view(PARAMS, modal.command_options("--modal -t -b openai hi", ai_slop_dispatch._normalize_flag_token),
+                              saved=SAVED)
+    assert (initial(text, "backend"), initial(text, "search")) == ("openai", "off")
+
+
+def test_types_opened_later_start_from_saved_defaults():
+    image = switch(modal.initial_view(PARAMS, {"mode": "text", "prompt": "a fox"}, saved=SAVED), "image")
+    assert initial(image, "backend") == "openai"
+    video = switch(image, "video", backend="grok")
+    assert initial(video, "backend") == "gemini"
+    grok = switch(video, backend="grok")
+    assert (initial(grok, "duration"), initial(grok, "resolution")) == ("6", "720p")
+
+
+def test_untouched_duration_follows_each_providers_default():
+    video = modal.initial_view(PARAMS, {"mode": "video", "backend": "grok"}, saved=SAVED)
+    veo = switch(video, backend="gemini")
+    assert initial(veo, "duration") == "4"
+    assert initial(switch(veo, backend="grok"), "duration") == "6"
+    chosen = switch(video, backend="gemini", duration="12")
+    assert initial(chosen, "duration") == "8"
+
+
+def slash(text, **params):
+    return ai_slop_dispatch.dispatch({"body": urllib.parse.urlencode({**PARAMS, "text": text, **params})}, None)
+
+
+def test_slash_form_reads_saved_defaults_and_falls_back_visibly(monkeypatch):
+    monkeypatch.setenv("USER_DEFAULTS_TABLE_NAME", "test-user-defaults")
+    with patch.object(ai_slop_dispatch, "_slack_api_post") as slack, \
+            patch.object(ai_slop_dispatch.user_defaults, "load", return_value=SAVED) as load:
+        slash("-v")
+    load.assert_called_once_with("alice")
+    view = slack.call_args.args[1]["view"]
+    assert initial(view, "backend") == "gemini"
+    assert json.loads(view["private_metadata"])["saved"] == SAVED
+    with patch.object(ai_slop_dispatch, "_slack_api_post") as slack, \
+            patch.object(ai_slop_dispatch.user_defaults, "load", side_effect=RuntimeError("offline")):
+        slash("-v")
+    view = slack.call_args.args[1]["view"]
+    assert initial(view, "backend") == "grok"
+    assert "could not be loaded" in view["blocks"][1]["elements"][0]["text"]
+
+
+@pytest.mark.parametrize("command", ["--defaults", "—defaults", "--defaults -b grok"])
+def test_defaults_command_opens_the_defaults_form(monkeypatch, command):
+    monkeypatch.setenv("USER_DEFAULTS_TABLE_NAME", "test-user-defaults")
+    with patch.object(ai_slop_dispatch, "_slack_api_post") as slack, \
+            patch.object(ai_slop_dispatch.user_defaults, "load", return_value={"video_resolution": "480p"}), \
+            patch.object(ai_slop_dispatch, "_publish") as publish:
+        response = slash(command)
+    assert response["body"] == ""
+    method, request = slack.call_args.args
+    assert method == "views.open" and request["trigger_id"] == "trigger"
+    view = request["view"]
+    assert view["callback_id"] == modal.DEFAULTS_CALLBACK_ID
+    assert initial(view, "video_resolution") == "480p"
+    assert initial(view, "text_backend") == modal.SERVICE_DEFAULT
+    service = inputs(view)["text_backend"]["element"]["initial_option"]["text"]["text"]
+    assert service == "Service default (OpenAI)"
+    publish.assert_not_called()
+
+
+@pytest.mark.parametrize("problem,expected", [
+    ("disabled", "not set up"), ("unreadable", "Could not load"), ("no_trigger", "trigger_id"),
+])
+def test_defaults_form_is_not_opened_without_current_values(monkeypatch, problem, expected):
+    if problem != "disabled":
+        monkeypatch.setenv("USER_DEFAULTS_TABLE_NAME", "test-user-defaults")
+    params = {"trigger_id": ""} if problem == "no_trigger" else {}
+    with patch.object(ai_slop_dispatch, "_slack_api_post") as slack, \
+            patch.object(ai_slop_dispatch.user_defaults, "load", side_effect=RuntimeError("offline")):
+        response = slash("--defaults", **params)
+    assert expected in json.loads(response["body"])["text"]
+    slack.assert_not_called()
+
+
+def test_saving_defaults_stores_choices_and_confirms():
+    view = filled(modal.defaults_view("alice", {"text_backend": "grok", "video_resolution": "480p"}),
+                  text_backend=modal.SERVICE_DEFAULT, video_backend="gemini", gemini_video_duration="6")
+    with patch.object(ai_slop_dispatch.user_defaults, "save") as save, \
+            patch.object(ai_slop_dispatch, "_publish") as publish:
+        response = ai_slop_dispatch.dispatch(interaction({"type": "view_submission", "view": view}), None)
+    save.assert_called_once_with("alice", {"video_backend": "gemini", "gemini_video_duration": "6",
+                                           "video_resolution": "480p"})
+    body = json.loads(response["body"])
+    assert body["response_action"] == "update"
+    summary = "\n".join(block["text"]["text"] for block in body["view"]["blocks"])
+    assert "Provider: OpenAI _(service default)_" in summary
+    assert "Veo duration: 6 seconds" in summary and "Grok resolution: 480p" in summary
+    publish.assert_not_called()
+
+
+@pytest.mark.parametrize("failure", ["invalid", "write"])
+def test_failed_defaults_save_keeps_form_open(failure):
+    view = filled(modal.defaults_view("alice", {}), video_resolution="4k" if failure == "invalid" else "720p")
+    with patch.object(ai_slop_dispatch.user_defaults, "save", side_effect=RuntimeError("offline")) as save:
+        response = ai_slop_dispatch.dispatch(interaction({"type": "view_submission", "view": view}), None)
+    body = json.loads(response["body"])
+    assert body["response_action"] == "errors"
+    if failure == "invalid":
+        assert body["errors"] == {inputs(view)["video_resolution"]["block_id"]: "Choose one of the listed options."}
+        save.assert_not_called()
+    else:
+        assert "try Save again" in body["errors"][inputs(view)["text_backend"]["block_id"]]
+
+
+def test_help_documents_defaults():
+    assert "--defaults" in ai_slop_dispatch.HELP_TEXT
+    assert "then your defaults, then the service defaults" in ai_slop_dispatch.HELP_TEXT
