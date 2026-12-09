@@ -18,6 +18,7 @@ import parsing
 import payments
 import prompts
 import providers
+import retries
 import slack
 import usage
 import user_defaults
@@ -25,12 +26,15 @@ import web_search
 
 
 CANONICAL_SLASH_COMMAND = "/slop-bot"
+# Requests whose failures carry a Retry button that reopens their form.
+RETRY_SOURCES = ("slash", "generation_modal", "conversation")
 
 
 def ai_slop_bot(event, _):
     """Entry point for the Lambda that generates text or images."""
     response_url = None
     source = "slash"
+    message = {}
     try:
         # pylint: disable=broad-except
         print(f"SNS MESSAGE: {event['Records'][0]['Sns']['Message']}")
@@ -94,22 +98,22 @@ def ai_slop_bot(event, _):
                                             has_references=bool(reference_refs))
         bufo_error = _validate_bufo_mode(parsed)
         if parsed.search_error:
-            slack.post_ephemeral(response_url, parsed.search_error)
+            _post_rejection(response_url, parsed.search_error, message)
             return
         if bufo_error:
-            slack.post_ephemeral(response_url, bufo_error)
+            _post_rejection(response_url, bufo_error, message)
             return
         resolution_error = _validate_video_resolution(parsed)
         if resolution_error:
-            slack.post_ephemeral(response_url, resolution_error)
+            _post_rejection(response_url, resolution_error, message)
             return
         validation_error = _validate_media_references(parsed, source_ref, reference_refs)
         if validation_error:
-            slack.post_ephemeral(response_url, validation_error)
+            _post_rejection(response_url, validation_error, message)
             return
 
         if parsed.upload_requested:
-            slack.post_ephemeral(response_url, "--upload can only be used from the slash command composer.")
+            _post_rejection(response_url, "--upload can only be used from the slash command composer.", message)
             return
 
         if parsed.usage:
@@ -335,7 +339,8 @@ def ai_slop_bot(event, _):
     except Exception as exc:
         print("COMMAND ERROR: " + str(exc))
         traceback.print_exc()
-        _post_error_safe(_describe_error_for_user(exc), source=source, response_url=response_url)
+        _post_error_safe(_describe_error_for_user(exc), source=source, response_url=response_url,
+                         message=message)
     # pylint: enable=broad-except
 
 
@@ -438,6 +443,7 @@ def _continue_conversation(message: dict, response_url: str):  # pylint: disable
             response_url,
             "Someone else continued this conversation at the same time. "
             "Your turn was not added; click Continue and try again.",
+            retry_id=_save_retry(message),
         )
         return
 
@@ -486,7 +492,27 @@ def _describe_error_for_user(exc: Exception) -> str:
     return message
 
 
-def _post_error_safe(text, *, source, response_url):
+def _save_retry(message: dict) -> str | None:
+    """Store a failed generation request for its Retry button; None when it can't be retried."""
+    source = message.get("source")
+    if not retries.is_enabled() or source not in RETRY_SOURCES:
+        return None
+    try:
+        # Account and admin commands are not generations, so they get no Retry.
+        if source == "slash" and not _requests_generation(parsing.parse_command(message.get("prompt", ""))):
+            return None
+        return retries.save(message)
+    except Exception as exc:  # pylint: disable=broad-except
+        print(f"RETRY SAVE ERROR: {exc}")
+        return None
+
+
+def _post_rejection(response_url: str, text: str, message: dict):
+    """Explain privately why a generation request was not run, offering to fix and resend it."""
+    slack.post_ephemeral(response_url, text, retry_id=_save_retry(message))
+
+
+def _post_error_safe(text, *, source, response_url, message=None):
     """Best-effort error post — never raises into the caller."""
     try:
         if source in ("hall_of_fame", "hall_of_fame_shortcut") and response_url:
@@ -494,7 +520,7 @@ def _post_error_safe(text, *, source, response_url):
         elif source == "make_emoji" and response_url:
             slack.post_ephemeral(response_url, "Could not make an emoji from that photo. Please try again.")
         elif response_url:
-            slack.post_error(response_url, text)
+            slack.post_error(response_url, text, retry_id=_save_retry(message or {}))
     # pylint: disable=broad-except
     except Exception as exc:
         print(f"ERROR POSTING ERROR: {exc}")

@@ -537,6 +537,56 @@ def command_options(prompt, normalize_flag):
     return options
 
 
+def retry_options(request, normalize_flag):
+    """Prefill options and a notice that reopen a failed request's form.
+
+    Slack deletes uploads once the bot reads them and file inputs cannot be
+    prefilled, so uploaded files must be added again.
+    """
+    references = request.get("reference_images") or []
+    if request.get("source") == "generation_modal":
+        options = _generation_options(request["generation"], references)
+    else:
+        options = command_options(request.get("prompt", ""), normalize_flag)
+    notices = []
+    uploads = sum(reference.get("source") == "slack_file" for reference in references)
+    uploads += (request.get("source_video") or {}).get("source") == "slack_file"
+    if uploads:
+        notices.append(f"Add your {uploads} uploaded file{'s' if uploads != 1 else ''} again; "
+                       "uploads can't be carried over.")
+    if len(options["prompt"]) > 3000:
+        options["prompt"] = options["prompt"][:3000]
+        notices.append("Your prompt was shortened to the form's 3,000-character limit.")
+    return options, " ".join(notices)
+
+
+def _generation_options(generation, references):
+    """Form settings that produce a structured request the form submitted."""
+    mode = generation["mode"]
+    options = {"mode": mode, "prompt": generation["prompt"], "backend": generation["backend"],
+               "potato": ["on"] if generation.get("potato") else []}
+    if mode == "text":
+        options["output"] = generation.get("output", "normal")
+        if options["output"] == "normal" and generation["backend"] != "gemini":
+            # Otherwise search was forced off; leave the saved default for the form.
+            options["search"] = generation.get("search", "auto")
+        return options
+    options["urls"] = "\n".join(reference["value"] for reference in references if reference["source"] == "url")
+    if mode == "image":
+        options["image_op"] = "edit" if references else "generate"
+        return options
+    voices = generation.get("voices") or []
+    options.update(
+        video_op=generation.get("video_op") or "generate", duration=str(generation.get("duration") or ""),
+        resolution=generation.get("resolution") or "", video_url=generation.get("video_url") or "",
+        voices=[voice for voice in voices if voice in PRESET_VOICES],
+        custom_voices=", ".join(voice for voice in voices if voice not in PRESET_VOICES),
+    )
+    if references:
+        options["role"] = references[0]["role"]
+    return options
+
+
 SERVICE_DEFAULT = "service"
 # Defaults form sections: (heading, note, ((saved setting, label, choices), ...)).
 DEFAULT_SECTIONS = (

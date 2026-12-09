@@ -152,6 +152,23 @@ button, so an exchange can run for many turns without threads or mentions.
   after it is clicked, so submit the form promptly.
 - Requires `CONVERSATIONS_TABLE_NAME`; without it, replies have no button.
 
+### Retrying failed requests
+
+When a generation fails, whether a provider declines it (for example, content
+moderation), times out, or errors, or the bot rejects its options, the private
+error message carries a *Retry* button. Clicking it reopens the generation form
+filled in with that request's prompt and settings, whether it came from a
+command or the form, so you can reword it and click Generate. A failed Continue
+turn reopens the Continue form with its follow-up instead.
+
+- Uploaded images and videos must be added again; the form says how many.
+  Image and video URLs are kept.
+- A retry is a new request with the usual balance checks and billing.
+- Retry works for 24 hours, and only for the person who sent the request.
+  Account and admin commands, such as `--usage` or `--pay`, and requests
+  stopped for a low balance have no Retry button.
+- Requires `RETRIES_TABLE_NAME` on both Lambdas; without it, errors have no button.
+
 ### Web search
 
 Ordinary text replies offer the model hosted web search. It can answer stable
@@ -592,6 +609,7 @@ is promotional through at least November 21, 2026; recheck rates on later review
 | `LEDGER_TABLE_NAME` | `ai-slop-ledger` | DynamoDB credit ledger table for payments and admin adjustments |
 | `CONVERSATIONS_TABLE_NAME` | unset | DynamoDB table for Continue-button conversations; replies have no button when unset |
 | `USER_DEFAULTS_TABLE_NAME` | unset | DynamoDB table of saved personal defaults (`ai-slop-user-defaults` in Terraform); service defaults apply to everyone when unset |
+| `RETRIES_TABLE_NAME` | unset | DynamoDB table of failed requests behind Retry buttons (`ai-slop-retries` in Terraform); errors have no button when unset |
 | `VENMO_USERNAME` | `Saxon-Parker` | Venmo username for the existing -pay flow; verified checkout uses the configured PayPal merchant account |
 | `ADMIN_USERS` | `saxon` | Comma-separated Slack usernames allowed to use budget admin commands |
 | `REFERENCE_IMAGE_MAX_BYTES` | `20971520` | Maximum reference image size before normalization |
@@ -605,6 +623,7 @@ is promotional through at least November 21, 2026; recheck rates on later review
 | `SLACK_BOT_TOKEN` | Slack Web API token for opening and updating upload modals |
 | `TEXT_BACKEND`, `IMAGE_BACKEND`, `VIDEO_BACKEND` | Service-default providers in the generation and defaults forms; Terraform supplies the same defaults as the bot |
 | `USER_DEFAULTS_TABLE_NAME` | Table the generation form reads saved defaults from and the `--defaults` form saves to; `--defaults` is unavailable when unset |
+| `RETRIES_TABLE_NAME` | Table Retry buttons read failed requests from to reopen the form |
 
 ## Build
 

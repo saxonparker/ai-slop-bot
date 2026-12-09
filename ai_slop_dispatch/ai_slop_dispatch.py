@@ -20,6 +20,7 @@ import urllib.request
 import boto3
 import generation_modal
 import hall_of_fame
+import retries
 import user_defaults
 
 
@@ -52,6 +53,7 @@ HELP_TEXT = f"""*slop-bot* — AI text, image, and video generation
   `{CANONICAL_SLASH_COMMAND} -t <prompt>` — answer without web search
   Text replies use OpenAI by default and search automatically when useful. Search is also supported by Grok and Claude; Gemini replies do not search.
   Every text reply has a *Continue* button — click it to add a follow-up turn. Anyone can continue and pays for their own turns; `-p`, `-e`, `-b`, and the search mode from the first prompt carry over (`-bufo` is single-shot).
+  When a request fails, the error has a *Retry* button that reopens the form with your prompt and settings filled in, from a command or the form; add uploaded files again.
   `{CANONICAL_SLASH_COMMAND} -u` or `{CANONICAL_SLASH_COMMAND} --usage` — show your usage stats and credit balance
   `{CANONICAL_SLASH_COMMAND} -g` or `{CANONICAL_SLASH_COMMAND} --gallery` — show the AI Slop Gallery link
   `{CANONICAL_SLASH_COMMAND} -pay <amount>` or `{CANONICAL_SLASH_COMMAND} --pay <amount>` — get credits and payment instructions
@@ -209,12 +211,7 @@ def _handle_slash_command(event):
         if not params.get("trigger_id"):
             return _json_response("Slack did not include a trigger_id; run /slop-bot again to open the form.")
         options = generation_modal.command_options(prompt, _normalize_flag_token)
-        try:
-            saved, notice = user_defaults.load(params.get("user_name", "")), ""
-        except RuntimeError:
-            # The form shows every value it will submit, so service defaults are safe here.
-            traceback.print_exc()
-            saved, notice = {}, "Your saved defaults could not be loaded, so this form shows service defaults."
+        saved, notice = _saved_defaults(params.get("user_name", ""))
         _slack_api_post("views.open", {
             "trigger_id": params["trigger_id"],
             "view": generation_modal.initial_view(params, options, saved=saved, notice=notice),
@@ -233,6 +230,16 @@ def _handle_slash_command(event):
     }
     _publish(message)
     return _json_response(f'Processing prompt "{prompt}"...')
+
+
+def _saved_defaults(user: str) -> tuple[dict, str]:
+    """A user's saved defaults for the generation form, with a notice when they can't be read."""
+    try:
+        return user_defaults.load(user), ""
+    except RuntimeError:
+        # The form shows every value it will submit, so service defaults are safe here.
+        traceback.print_exc()
+        return {}, "Your saved defaults could not be loaded, so this form shows service defaults."
 
 
 def _open_defaults_form(params):
@@ -326,6 +333,9 @@ def _handle_block_action(payload: dict):
         if action.get("action_id") == "conversation_continue":
             _open_continue_modal(payload, action.get("value") or "")
             return _json_payload({})
+        if action.get("action_id") == "generation_retry":
+            _open_retry_form(payload, action.get("value") or "")
+            return _json_payload({})
         if action.get("action_id") in ("hall_of_fame_add", "hall_of_fame_remove"):
             key = hall_of_fame.validate_key(action.get("value"))
             _publish({
@@ -409,8 +419,41 @@ def _handle_event(event):
     return _json_response("ok")
 
 
-def _open_continue_modal(payload: dict, conversation_id: str):
-    """Open the follow-up prompt modal for a Continue button click."""
+def _open_retry_form(payload: dict, retry_id: str):
+    """Reopen a failed request's form, filled in, so the user can edit and resend it."""
+    user = (payload.get("user") or {}).get("username") or (payload.get("user") or {}).get("name") or ""
+    try:
+        request = retries.load(retry_id, user)
+        notice = "" if request else "That request is no longer available, so this form starts empty."
+    except RuntimeError:
+        traceback.print_exc()
+        request, notice = None, "Your last request could not be loaded, so this form starts empty."
+    if request and request.get("source") == "conversation":
+        _open_continue_modal(payload, request.get("conversation_id", ""), prompt=request.get("prompt", ""))
+        return
+    options, retry_notice = (generation_modal.retry_options(request, _normalize_flag_token)
+                             if request else ({}, ""))
+    saved, defaults_notice = _saved_defaults(user)
+    channel = payload.get("channel") or {}
+    # The click's response_url is fresh, so the reopened form gets the full time to submit.
+    params = {"response_url": payload["response_url"], "channel_id": channel.get("id", ""),
+              "channel_name": channel.get("name", ""), "user_name": user}
+    try:
+        view = generation_modal.initial_view(
+            params, options, saved=saved, notice=" ".join(filter(None, (notice, retry_notice, defaults_notice))),
+        )
+    except ValueError as exc:
+        # A setting the form can't show, such as an unknown -b; keep the prompt and explain.
+        view = generation_modal.initial_view(
+            params, {key: options[key] for key in ("mode", "prompt") if key in options}, saved=saved,
+            notice=" ".join(filter(None, (f"Some settings could not be restored. {exc}",
+                                          retry_notice, defaults_notice))),
+        )
+    _slack_api_post("views.open", {"trigger_id": payload["trigger_id"], "view": view})
+
+
+def _open_continue_modal(payload: dict, conversation_id: str, prompt: str = ""):
+    """Open the follow-up prompt modal for a Continue button click, or a Retry of a failed turn."""
     channel = payload.get("channel") or {}
     metadata = {
         "conversation_id": conversation_id,
@@ -423,11 +466,11 @@ def _open_continue_modal(payload: dict, conversation_id: str):
     }
     _slack_api_post("views.open", {
         "trigger_id": payload["trigger_id"],
-        "view": _continue_view(metadata),
+        "view": _continue_view(metadata, prompt),
     })
 
 
-def _continue_view(metadata: dict) -> dict:
+def _continue_view(metadata: dict, prompt: str = "") -> dict:
     return {
         "type": "modal",
         "callback_id": "ai_slop_continue",
@@ -439,7 +482,7 @@ def _continue_view(metadata: dict) -> dict:
             "type": "input",
             "block_id": "prompt_block",
             "label": {"type": "plain_text", "text": "Follow-up"},
-            "element": _plain_text_input("prompt", multiline=True),
+            "element": _plain_text_input("prompt", initial_value=prompt, multiline=True),
         }],
     }
 

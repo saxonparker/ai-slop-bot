@@ -92,6 +92,19 @@ def conversation_action(conversation_id: str) -> dict:
     }
 
 
+def retry_action(retry_id: str) -> dict:
+    """Retry button on a failed request; dispatch reopens its form filled in."""
+    return {
+        "type": "actions",
+        "elements": [{
+            "type": "button",
+            "text": {"type": "plain_text", "text": "Retry"},
+            "action_id": "generation_retry",
+            "value": retry_id,
+        }],
+    }
+
+
 def hall_of_fame_action(key: str, featured: bool = True) -> dict:
     """Use explicit add/remove actions so old Slack messages stay safe to click."""
     return {
@@ -309,18 +322,25 @@ def post_video_response(channel_id: str, user: str, display: str, video_bytes: b
     return file_id
 
 
-def post_ephemeral(response_url: str, text: str = "", blocks: list[dict] | None = None):
-    """Post a message only visible to the requesting user."""
+def post_ephemeral(response_url: str, text: str = "", blocks: list[dict] | None = None,
+                   retry_id: str | None = None):
+    """Post a message only visible to the requesting user, with an optional Retry button."""
     if blocks is None:
-        blocks = [{"type": "section", "text": {"type": "mrkdwn", "text": text}}]
+        # Section text is capped at 3,000 characters; `text` keeps the full message.
+        blocks = [{"type": "section", "text": {"type": "mrkdwn", "text": _truncate(text, 3000)}}]
+    if retry_id:
+        blocks = blocks + [retry_action(retry_id)]
     payload = {"response_type": "ephemeral", "replace_original": False, "blocks": blocks}
     if text:
         payload["text"] = text
     requests.post(response_url, data=json.dumps(payload), timeout=10000)
 
 
-def post_error(response_url: str, error: str):
-    """Post an error message back to Slack."""
+def post_error(response_url: str, error: str, retry_id: str | None = None):
+    """Post an error message back to Slack, with a Retry button when the request was stored."""
+    if retry_id:
+        post_ephemeral(response_url, str(error), retry_id=retry_id)
+        return
     requests.post(
         response_url,
         data=json.dumps({"text": str(error)}),
