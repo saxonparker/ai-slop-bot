@@ -19,6 +19,7 @@ import user_defaults
 CALLBACK_ID = "ai_slop_generate"
 DEFAULTS_CALLBACK_ID = "ai_slop_defaults"
 MAX_AGE_SECONDS = 25 * 60
+POST_TO_BLOCK = "post_to_block"
 BACKENDS = {
     "text": {"openai": "OpenAI", "grok": "Grok", "anthropic": "Claude", "gemini": "Gemini"},
     "image": {"grok": "Grok", "gemini": "Gemini", "openai": "OpenAI"},
@@ -83,6 +84,28 @@ def _note(text):
     return {"type": "context", "elements": [_plain(text)]}
 
 
+def conversation_picker(channel_id):
+    """Ask where a form opened from a Retry button posts its result.
+
+    A Retry button sits on a private message, and Slack keeps every reply to
+    that click's response_url private too. This picker makes Slack send a
+    response_url for the chosen conversation when the form is submitted.
+    """
+    element = {"type": "conversations_select", "action_id": "post_to",
+               "default_to_current_conversation": True, "response_url_enabled": True}
+    if channel_id:
+        element["initial_conversation"] = channel_id
+    return {"type": "input", "block_id": POST_TO_BLOCK, "label": _plain("Post to"), "element": element}
+
+
+def picked_destination(response_urls):
+    """The (response_url, channel_id) Slack sent for the conversation picker, or None."""
+    for entry in response_urls or []:
+        if entry.get("block_id") == POST_TO_BLOCK and entry.get("response_url"):
+            return entry["response_url"], entry.get("channel_id", "")
+    return None
+
+
 def _duration(backend, saved):
     """A provider's default video length: the user's saved default, then the service's."""
     return user_defaults.resolve(f"{'gemini' if backend == 'gemini' else 'grok'}_video_duration", saved)
@@ -122,7 +145,11 @@ def _normalize(mode, draft, saved=None):
 
 
 def initial_view(params, options=None, *, saved=None, notice=""):
-    """Open a form in the slash command's channel; flag prefills beat saved defaults."""
+    """Open a form in the slash command's channel; flag prefills beat saved defaults.
+
+    Without a response_url (a form reopened from a Retry button), the form asks
+    where to post, starting from params' channel.
+    """
     options = options or {}
     saved = saved or {}
     mode = options.get("mode", "text")
@@ -190,9 +217,13 @@ def build_view(metadata, prompt="", *, notice=""):
         if draft["potato"]:
             potato["initial_options"] = potato["options"]
         blocks.append(_input(mode, "potato", "Style", potato, optional=True))
-    channel = metadata["context"].get("channel_name")
-    blocks.append(_note(f"Results post to #{channel}." if channel else
-                        "Results post to the conversation where you opened this form."))
+    context = metadata["context"]
+    if not context["response_url"]:
+        blocks.append(conversation_picker(context.get("post_to") or context["channel_id"]))
+    else:
+        channel = context.get("channel_name")
+        blocks.append(_note(f"Results post to #{channel}." if channel else
+                            "Results post to the conversation where you opened this form."))
     return {
         "type": "modal", "callback_id": CALLBACK_ID, "title": _plain("Generate with slop-bot"),
         "submit": _plain("Generate"), "close": _plain("Cancel"),
@@ -321,6 +352,8 @@ def _capture(view):
             file_id = file["id"]
             files[file_id] = {"id": file_id, "name": (file.get("name") or file_id)[:75]}
         draft[kind] = list(files.values())
+    if "post_to" in values:
+        metadata["context"]["post_to"] = values["post_to"].get("selected_conversation") or ""
     return metadata, values.get("prompt", {}).get("value") or ""
 
 
@@ -367,9 +400,14 @@ def _url(raw):
     return value
 
 
-def submission(view):
-    """Validate before acknowledging submission; return a structured SNS job."""
+def submission(view, response_urls=None):
+    """Validate before acknowledging submission; return a structured SNS job.
+
+    response_urls is the submission payload's list, set when the form has a
+    conversation picker.
+    """
     metadata, prompt = _capture(view)
+    context = metadata["context"]
     mode = metadata["mode"]
     draft = metadata["drafts"][mode]
     # Errors must target an input block that is currently visible.
@@ -382,7 +420,13 @@ def submission(view):
 
     if not prompt.strip():
         error("prompt", "Enter a prompt.")
-    if time.time() - metadata["opened_at"] > MAX_AGE_SECONDS:
+    delivery = (context["response_url"], context["channel_id"])
+    if not context["response_url"]:
+        # Slack sends this response_url with the submission, so the form doesn't expire.
+        delivery = picked_destination(response_urls)
+        if not delivery:
+            errors[POST_TO_BLOCK] = "Choose where to post the result."
+    elif time.time() - metadata["opened_at"] > MAX_AGE_SECONDS:
         error("prompt", "This form expired. Reopen /slop-bot so the result can be delivered.")
     backend = draft["backend"]
     if backend not in BACKENDS[mode]:
@@ -402,11 +446,13 @@ def submission(view):
             _validate_video(draft, request, error)
     if errors:
         return errors, None
-    context = metadata["context"]
+    response_url, channel_id = delivery
     return {}, {
         "source": "generation_modal", "generation": request,
         "prompt": prompt, "user": context["user_name"],
-        **{key: context[key] for key in ("response_url", "channel_id", "channel_name")},
+        "response_url": response_url, "channel_id": channel_id,
+        # A conversation picked other than the original has no known name.
+        "channel_name": context["channel_name"] if channel_id == context["channel_id"] else "",
         "reference_images": references, "source_video": source_video,
     }
 

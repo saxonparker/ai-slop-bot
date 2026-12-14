@@ -161,6 +161,11 @@ filled in with that request's prompt and settings, whether it came from a
 command or the form, so you can reword it and click Generate. A failed Continue
 turn reopens the Continue form with its follow-up instead.
 
+- The reopened form has a *Post to* field set to the conversation where you
+  clicked Retry, and the result posts there for everyone, like any other
+  generation. Slack keeps replies to a click on a private message private, so
+  the field is how the form gets a link that posts publicly. The form does not
+  expire.
 - Uploaded images and videos must be added again; the form says how many.
   Image and video URLs are kept.
 - A retry is a new request with the usual balance checks and billing.

@@ -40,6 +40,8 @@ def filled(view, **changes):
             value = {"selected_options": [{"value": option} for option in selected]}
         elif kind == "file_input":
             value = {"files": changes.get(action, [])}
+        elif kind == "conversations_select":
+            value = {"selected_conversation": changes.get(action, element.get("initial_conversation"))}
         else:
             value = {"value": changes.get(action, element.get("initial_value", ""))}
         state[block["block_id"]] = {action: value}

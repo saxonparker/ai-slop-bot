@@ -305,7 +305,7 @@ def _handle_interaction(event):
     if view.get("callback_id") == generation_modal.DEFAULTS_CALLBACK_ID:
         return _handle_defaults_submission(view)
     if view.get("callback_id") == generation_modal.CALLBACK_ID:
-        errors, message = generation_modal.submission(view)
+        errors, message = generation_modal.submission(view, payload.get("response_urls"))
         if errors:
             return _json_payload({"response_action": "errors", "errors": errors})
         try:
@@ -429,14 +429,16 @@ def _open_retry_form(payload: dict, retry_id: str):
         traceback.print_exc()
         request, notice = None, "Your last request could not be loaded, so this form starts empty."
     if request and request.get("source") == "conversation":
-        _open_continue_modal(payload, request.get("conversation_id", ""), prompt=request.get("prompt", ""))
+        _open_continue_modal(payload, request.get("conversation_id", ""), prompt=request.get("prompt", ""),
+                             pick_conversation=True)
         return
     options, retry_notice = (generation_modal.retry_options(request, _normalize_flag_token)
                              if request else ({}, ""))
     saved, defaults_notice = _saved_defaults(user)
     channel = payload.get("channel") or {}
-    # The click's response_url is fresh, so the reopened form gets the full time to submit.
-    params = {"response_url": payload["response_url"], "channel_id": channel.get("id", ""),
+    # The Retry button is on a private message, so its response_url can only post
+    # privately. With no response_url, the form asks where to post instead.
+    params = {"response_url": "", "channel_id": channel.get("id", ""),
               "channel_name": channel.get("name", ""), "user_name": user}
     try:
         view = generation_modal.initial_view(
@@ -452,14 +454,16 @@ def _open_retry_form(payload: dict, retry_id: str):
     _slack_api_post("views.open", {"trigger_id": payload["trigger_id"], "view": view})
 
 
-def _open_continue_modal(payload: dict, conversation_id: str, prompt: str = ""):
+def _open_continue_modal(payload: dict, conversation_id: str, prompt: str = "", *,
+                         pick_conversation: bool = False):
     """Open the follow-up prompt modal for a Continue button click, or a Retry of a failed turn."""
     channel = payload.get("channel") or {}
     metadata = {
         "conversation_id": conversation_id,
-        # The button's response_url posts the reply into the same channel,
-        # so no bot invite or chat.postMessage is needed.
-        "response_url": payload["response_url"],
+        # The Continue button's response_url posts the reply into the same
+        # channel, so no bot invite or chat.postMessage is needed. A Retry
+        # button's can only post privately, so that form asks where to post.
+        "response_url": "" if pick_conversation else payload["response_url"],
         "channel_id": channel.get("id", ""),
         "channel_name": channel.get("name", ""),
         "opened_at": int(time.time()),
@@ -471,6 +475,14 @@ def _open_continue_modal(payload: dict, conversation_id: str, prompt: str = ""):
 
 
 def _continue_view(metadata: dict, prompt: str = "") -> dict:
+    blocks = [{
+        "type": "input",
+        "block_id": "prompt_block",
+        "label": {"type": "plain_text", "text": "Follow-up"},
+        "element": _plain_text_input("prompt", initial_value=prompt, multiline=True),
+    }]
+    if not metadata["response_url"]:
+        blocks.append(generation_modal.conversation_picker(metadata["channel_id"]))
     return {
         "type": "modal",
         "callback_id": "ai_slop_continue",
@@ -478,12 +490,7 @@ def _continue_view(metadata: dict, prompt: str = "") -> dict:
         "title": {"type": "plain_text", "text": "Continue"},
         "submit": {"type": "plain_text", "text": "Send"},
         "close": {"type": "plain_text", "text": "Cancel"},
-        "blocks": [{
-            "type": "input",
-            "block_id": "prompt_block",
-            "label": {"type": "plain_text", "text": "Follow-up"},
-            "element": _plain_text_input("prompt", initial_value=prompt, multiline=True),
-        }],
+        "blocks": blocks,
     }
 
 
@@ -494,7 +501,16 @@ def _handle_continue_submission(payload: dict, view: dict):
     prompt = (_state_value(state, "prompt_block", "prompt").get("value") or "").strip()
     if not prompt:
         return _json_payload({"response_action": "errors", "errors": {"prompt_block": "Enter a prompt."}})
-    if time.time() - int(metadata.get("opened_at") or 0) > CONTINUE_MODAL_MAX_AGE_SECONDS:
+    response_url, channel_id = metadata.get("response_url", ""), metadata.get("channel_id", "")
+    if not response_url:
+        # A form reopened by Retry gets its response_url with the submission, so it doesn't expire.
+        delivery = generation_modal.picked_destination(payload.get("response_urls"))
+        if not delivery:
+            return _json_payload({"response_action": "errors", "errors": {
+                generation_modal.POST_TO_BLOCK: "Choose where to post the reply.",
+            }})
+        response_url, channel_id = delivery
+    elif time.time() - int(metadata.get("opened_at") or 0) > CONTINUE_MODAL_MAX_AGE_SECONDS:
         return _json_payload({"response_action": "errors", "errors": {
             "prompt_block": "This form has expired. Close it and click Continue again.",
         }})
@@ -506,9 +522,9 @@ def _handle_continue_submission(payload: dict, view: dict):
         # `username` is the same handle slash commands deliver as user_name, so
         # balances and usage line up. Signatures are verified before routing.
         "user": user.get("username") or user.get("name") or "",
-        "response_url": metadata.get("response_url", ""),
-        "channel_id": metadata.get("channel_id", ""),
-        "channel_name": metadata.get("channel_name", ""),
+        "response_url": response_url,
+        "channel_id": channel_id,
+        "channel_name": metadata.get("channel_name", "") if channel_id == metadata.get("channel_id") else "",
     })
     return _json_payload({})
 

@@ -96,6 +96,22 @@ def submit_form(message):
     invoke(message["prompt"], **{key: value for key, value in message.items() if key != "prompt"})
 
 
+PICKED_URL = "https://hooks.slack.example/picked"
+
+
+def response_urls(filled_view):
+    """The response_urls Slack sends for a submitted form's conversation picker."""
+    picked = filled_view["state"]["values"][modal.POST_TO_BLOCK]["post_to"]["selected_conversation"]
+    return [{"block_id": modal.POST_TO_BLOCK, "action_id": "post_to",
+             "channel_id": picked, "response_url": PICKED_URL}]
+
+
+def submit_retry(view, **changes):
+    """Submit a reopened generation form as Slack does."""
+    view = filled(view, **changes)
+    return modal.submission(view, response_urls(view))
+
+
 # ── Slack payload ────────────────────────────────────────────────────────────
 
 def test_error_with_retry_is_private_and_carries_the_button():
@@ -133,7 +149,7 @@ def test_declined_form_request_reopens_with_the_same_settings(
     view = click_retry(retry_id, user="alice")
     assert prompt_of(view) == "a fox"
     assert notice_of(view) == ""
-    errors, again = modal.submission(filled(view))
+    errors, again = submit_retry(view)
     assert not errors
     assert again["generation"] == message["generation"]
     assert again["reference_images"] == message["reference_images"]
@@ -163,15 +179,53 @@ def test_reopened_video_keeps_every_setting_but_asks_for_uploads_again(
         "potato": ["on"], "images": [],
     }
     assert notice_of(view) == "Add your 1 uploaded file again; uploads can't be carried over."
-    # Results go where the Retry was clicked, with a fresh response_url.
-    assert json.loads(view["private_metadata"])["context"] == {
-        "response_url": "https://hooks.slack.example/retry", "channel_id": "C9",
-        "channel_name": "random", "user_name": "alice",
-    }
-    errors, again = modal.submission(filled(view, upload_images=[{"id": "F2", "name": "fox.png"}]))
+    errors, again = submit_retry(view, upload_images=[{"id": "F2", "name": "fox.png"}])
     assert not errors
     assert again["generation"] == message["generation"]
     assert [ref["value"] for ref in again["reference_images"]] == ["https://example.com/a.png", "F2"]
+
+
+# ── Where retried results post ──────────────────────────────────────────────
+
+def test_retried_form_posts_publicly_where_retry_was_clicked(table, bot):  # pylint: disable=redefined-outer-name
+    retry_id = retries.save({"source": "slash", "prompt": "-i a fox", "user": "bob"})
+    view = click_retry(retry_id)
+    # The Retry click's response_url can only post privately; the picker gets a public one.
+    assert json.loads(view["private_metadata"])["context"]["response_url"] == ""
+    picker = inputs(view)["post_to"]
+    assert picker["block_id"] == modal.POST_TO_BLOCK
+    assert {key: picker["element"][key] for key in (
+        "type", "initial_conversation", "default_to_current_conversation", "response_url_enabled")} == {
+        "type": "conversations_select", "initial_conversation": "C9",
+        "default_to_current_conversation": True, "response_url_enabled": True,
+    }
+    assert "Results post to" not in json.dumps(view["blocks"])
+    errors, message = submit_retry(view)
+    assert not errors
+    assert (message["response_url"], message["channel_id"], message["channel_name"]) == (
+        PICKED_URL, "C9", "random")
+
+    submit_form(message)
+    assert bot.slack.post_image_response.call_args.args[0] == PICKED_URL
+
+
+def test_retried_form_needs_a_conversation_but_does_not_expire(table):  # pylint: disable=redefined-outer-name
+    view = click_retry(retries.save({"source": "slash", "prompt": "-i a fox", "user": "bob"}))
+    errors, message = modal.submission(filled(view))
+    assert errors == {modal.POST_TO_BLOCK: "Choose where to post the result."} and message is None
+
+    metadata = json.loads(view["private_metadata"])
+    metadata["opened_at"] -= 2 * 60 * 60
+    errors, message = submit_retry({**view, "private_metadata": json.dumps(metadata)}, post_to="C7")
+    assert not errors
+    # Another conversation's name is unknown, so it isn't reported as the original's.
+    assert (message["channel_id"], message["channel_name"]) == ("C7", "")
+
+
+def test_switching_type_keeps_the_picked_conversation(table):  # pylint: disable=redefined-outer-name
+    view = click_retry(retries.save({"source": "slash", "prompt": "-i a fox", "user": "bob"}))
+    switched = modal.updated_view(filled(view, post_to="C7"), [{"action_id": "mode_video", "value": "video"}])
+    assert inputs(switched)["post_to"]["element"]["initial_conversation"] == "C7"
 
 
 # ── Commands ─────────────────────────────────────────────────────────────────
@@ -227,6 +281,23 @@ def test_failed_continue_turn_reopens_the_continue_form(table, declined, monkeyp
     assert view["callback_id"] == "ai_slop_continue"
     assert view["blocks"][0]["element"]["initial_value"] == "more cats"
     assert json.loads(view["private_metadata"])["conversation_id"] == "conv1"
+    assert inputs(view)["post_to"]["element"]["initial_conversation"] == "C9"
+
+    def submit(urls):
+        payload = {"type": "view_submission", "user": {"id": "U1", "username": "bob"},
+                   "view": filled(view), "response_urls": urls}
+        with patch.object(ai_slop_dispatch, "_publish") as publish:
+            response = ai_slop_dispatch.dispatch(interaction(payload), None)
+        return json.loads(response["body"] or "{}"), publish
+
+    body, publish = submit([])
+    assert body["errors"] == {modal.POST_TO_BLOCK: "Choose where to post the reply."}
+    publish.assert_not_called()
+    body, publish = submit(response_urls(filled(view)))
+    assert body == {}
+    sent = publish.call_args.args[0]
+    assert (sent["conversation_id"], sent["prompt"], sent["response_url"], sent["channel_id"]) == (
+        "conv1", "more cats", PICKED_URL, "C9")
 
 
 def test_conflicting_continue_turn_offers_retry(table, bot, monkeypatch):  # pylint: disable=redefined-outer-name
