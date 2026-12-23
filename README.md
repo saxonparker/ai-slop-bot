@@ -10,11 +10,12 @@ slash-command payloads to the `/ai-slop` HTTP route during deployment.
 - `/slop-bot` — open the Text / Image / Video generation form
 - `/slop-bot --modal [flags] [prompt]` — open the form with options and a prompt pre-filled
 - `/slop-bot --help` — show the command reference
-- `/slop-bot --defaults` — view and set your default providers, web search, video lengths, and resolution
+- `/slop-bot --defaults` — view and set your default providers, web search, GIF and video lengths, and resolution
 - `/slop-bot <prompt>` — text response with automatic web search when useful (default: OpenAI)
 - `/slop-bot -s <prompt>` — require a web lookup with source links
 - `/slop-bot -t <prompt>` — answer without web search
 - `/slop-bot -i <prompt>` — image generation (default: Grok)
+- `/slop-bot --gif [seconds] <prompt>` — animated GIF from an image provider (default: Grok, 4 seconds)
 - `/slop-bot -v [seconds] <prompt>` — video generation (default: Grok)
 - `/slop-bot -e <prompt>` — emoji-only text response
 - `/slop-bot -bufo <prompt>` or `/slop-bot --bufo <prompt>` — sentiment-analyzed bufo-emoji-only rewriting sourced from bufopedia.com
@@ -30,7 +31,7 @@ slash-command payloads to the `/ai-slop` HTTP route during deployment.
 
 Run `/slop-bot` without a prompt to open a single modal with **Text**, **Image**,
 and **Video** buttons. `/slop-bot -i` and `/slop-bot -v` open the corresponding
-form; existing `--upload` and bare image `--edit` commands use the same modal.
+form, and `/slop-bot --gif` opens the Image form set to GIF. Existing `--upload` and bare image `--edit` commands use the same modal.
 Direct commands with prompts still generate immediately. Use `--modal` to
 review a pre-filled request first, for example
 `/slop-bot --modal -v 6 -b grok -r 720 a corgi surfing`. The form starts from
@@ -39,7 +40,7 @@ your [personal defaults](#personal-defaults); pre-filled flags replace them.
 | Type | Controls |
 |---|---|
 | Text | Provider, response style (text, emoji, Bufo), web search (Auto, Required, Off), potato mode |
-| Image | Provider, generate/edit, reference image uploads and URLs, potato mode |
+| Image | Provider, generate/edit, format (still image or animated GIF), GIF length, reference image uploads and URLs, potato mode |
 | Video | Provider, generate/edit/extend, duration, resolution, start frame or references, source video upload or URL, preset/custom voices, potato mode |
 
 The form shows controls supported by the selected provider and operation.
@@ -72,7 +73,7 @@ shows a summary of every setting as it now resolves.
 | Type | Defaults |
 |---|---|
 | Text | Provider, web search (Auto, Required, Off) |
-| Image | Provider |
+| Image | Provider, GIF length (1–6 seconds) |
 | Video | Provider, Grok duration (1–15 seconds), Veo duration (4, 6, or 8 seconds), Grok resolution |
 
 Each setting resolves in one order: an option chosen in the command or the
@@ -104,6 +105,7 @@ service defaults and says so.
 Flags can appear in any order unless a flag consumes the next value.
 
 - `-i` — image generation.
+- `--gif [seconds]`, `-gif [seconds]` — animated GIF, 1 to 6 seconds. See [Animated GIFs](#animated-gifs).
 - `-v [seconds]` — video generation. Without seconds, your saved default for the provider applies; otherwise Grok uses 10 seconds and Veo 8. Grok supports up to 15 seconds; Grok reference-to-video supports up to 10 seconds. Veo (`-b gemini`) supports 4, 6, or 8 seconds and snaps other requested durations to the nearest supported value.
 - `-e` — emoji-only response.
 - `-bufo`, `--bufo` — sentiment-analyzed bufo-emoji-only rewriting sourced from bufopedia.com.
@@ -259,6 +261,31 @@ Backend support differs slightly:
 - Gemini video supports one start image, but not loose references or video edit/extend operations.
 - OpenAI image uses the edit model when references are supplied.
 - Video edit/extend flags are Grok-only; use `-b grok` if `VIDEO_BACKEND` is not `grok`.
+
+### Animated GIFs
+
+`--gif` (or `-gif`) works like `-i`: the same providers, saved default provider,
+`--edit`/`--ref` references (up to 3), and `--upload` form. In the generation
+form, choose **Image**, then set **Format** to **Animated GIF**.
+
+```text
+/slop-bot --gif a corgi surfing
+/slop-bot --gif 2 -b gemini a corgi surfing
+/slop-bot --gif --edit https://example.com/cat.png make it wave
+```
+
+The provider draws one sprite sheet, a 4×4 grid of frames, and the bot slices it
+into a looping 16-frame GIF (`gif_maker.py`). A GIF therefore costs the same as
+one image at any length, and usage reports count it as an image. The length only
+sets playback speed: 2 seconds plays 8 frames per second, 4 seconds plays 4.
+Motion is choppier than video, and frames can shift if the model draws an uneven
+grid.
+
+A number right after `--gif` is the length, so `--gif 3 cats dancing` is a
+3-second GIF of "cats dancing". Lengths outside 1–6 are rejected. Without a
+number, your saved default applies, then 4 seconds. `--gif` cannot be combined
+with `-v`, video edit/extend, or `--start`. The Make emoji shortcut uses a GIF's
+first frame.
 
 ### Video voices
 
@@ -675,7 +702,7 @@ Infrastructure is managed with Terraform. CI/CD runs via GitHub Actions on push 
    - **Slash command** Request URL: `<base_url>/ai-slop`
      - Usage Hint:
        ```text
-       /slop-bot <prompt> | -i | -v [sec] | -g/--gallery | --upload | --edit [img-url] | --ref/--start <img-url> | --voice <voice-id> | --edit-video/--extend-video <video-url> | -b <backend> | -e | -bufo/--bufo | -p | -u | -pay <amt>
+       /slop-bot <prompt> | -i | --gif [sec] | -v [sec] | -g/--gallery | --upload | --edit [img-url] | --ref/--start <img-url> | --voice <voice-id> | --edit-video/--extend-video <video-url> | -b <backend> | -e | -bufo/--bufo | -p | -u | -pay <amt>
        ```
    - **Interactivity & Shortcuts** → Enable Interactivity
      - Request URL: `<base_url>/slack/interactions`

@@ -19,6 +19,7 @@ OPTIONS = {
     "text_backend": ("openai", "grok", "anthropic", "gemini"),
     "text_search": ("auto", "required", "off"),
     "image_backend": ("grok", "gemini", "openai"),
+    "gif_duration": tuple(str(seconds) for seconds in range(1, 7)),
     "video_backend": ("grok", "gemini"),
     "grok_video_duration": tuple(str(seconds) for seconds in range(1, 16)),
     "gemini_video_duration": ("4", "6", "8"),
@@ -69,6 +70,8 @@ def service_default(key: str) -> str:
     choices = OPTIONS[key]
     if key == "text_search":
         return "auto"
+    if key == "gif_duration":
+        return "4"
     if key == "video_resolution":
         value = os.environ.get("VIDEO_RESOLUTION", "").strip().lower()
         value = value if value.endswith("p") else f"{value}p"

@@ -39,10 +39,12 @@ HELP_TEXT = f"""*slop-bot* — AI text, image, and video generation
   `{CANONICAL_SLASH_COMMAND}` — open the Text / Image / Video generation form
   `{CANONICAL_SLASH_COMMAND} --modal [flags] [prompt]` — open the form with your choices pre-filled
   `{CANONICAL_SLASH_COMMAND} --help` — show this command reference
-  `{CANONICAL_SLASH_COMMAND} --defaults` — view and set your default providers, web search, video length, and resolution
+  `{CANONICAL_SLASH_COMMAND} --defaults` — view and set your default providers, web search, GIF and video lengths, and resolution
     Options you choose in a command or the form win, then your defaults, then the service defaults.
   `{CANONICAL_SLASH_COMMAND} <prompt>` — text response
   `{CANONICAL_SLASH_COMMAND} -i <prompt>` — image generation
+  `{CANONICAL_SLASH_COMMAND} --gif [seconds] <prompt>` — animated GIF (`-gif` also works)
+    1-6s, default 4s; 16 frames for the price of one image, so shorter GIFs look smoother
   `{CANONICAL_SLASH_COMMAND} -v [seconds] <prompt>` — video generation
     Grok: default 10s, max 15s; Grok reference-to-video: max 10s; Veo: 4/6/8s, snaps to nearest
   `{CANONICAL_SLASH_COMMAND} -e <prompt>` — emoji-only text response
@@ -71,6 +73,7 @@ HELP_TEXT = f"""*slop-bot* — AI text, image, and video generation
 *Flags can be combined:*
   `{CANONICAL_SLASH_COMMAND} -p -i a beautiful sunset` — potato mode image
   `{CANONICAL_SLASH_COMMAND} -i -b openai a cat` — image with GPT Image
+  `{CANONICAL_SLASH_COMMAND} --gif 2 -b gemini a corgi surfing` — 2-second GIF with Gemini
   `{CANONICAL_SLASH_COMMAND} -v -b gemini a corgi surfing` — video with Veo (native audio/dialogue)
 
 *Reference images and videos:*
@@ -79,6 +82,7 @@ HELP_TEXT = f"""*slop-bot* — AI text, image, and video generation
   `{CANONICAL_SLASH_COMMAND} -i --edit make this watercolor` — open the form with the prompt pre-filled
   `{CANONICAL_SLASH_COMMAND} -i --edit <image-url> turn this into a watercolor painting` — edit an image from a URL
   `{CANONICAL_SLASH_COMMAND} -i --ref <image-url> make something in this style` — add an image reference; repeat for multiple references
+  `{CANONICAL_SLASH_COMMAND} --gif --edit <image-url> make it wave` — animate an image; `--ref` and `--upload` work too
   `{CANONICAL_SLASH_COMMAND} -v --upload` — open a video prompt form for a start frame, loose references, or a source video
   `{CANONICAL_SLASH_COMMAND} -v --start <image-url> slow cinematic push in` — use an image URL as the start frame
   `{CANONICAL_SLASH_COMMAND} -v --ref <image-url> --ref <image-url> combine these subjects` — add image references
@@ -107,7 +111,7 @@ HELP_TEXT = f"""*slop-bot* — AI text, image, and video generation
 
 *Backends:*
   Text: `openai` (default), `grok`, `anthropic`, `gemini` (no web search)
-  Image: `grok` (default), `gemini`, `openai`
+  Image and GIF: `grok` (default), `gemini`, `openai`
   Video: `grok` (default), `gemini` (Veo 3.1)"""
 
 
@@ -120,6 +124,7 @@ _LONG_FLAGS = {
     "--pay",
     "--pay-test",
     "--upload",
+    "--gif",
     "--modal",
     "--defaults",
     "--edit",
@@ -206,7 +211,8 @@ def _handle_slash_command(event):
         return _json_response(HELP_TEXT)
     if any(_normalize_flag_token(token) == "--defaults" for token in prompt.split()):
         return _open_defaults_form(params)
-    if (not prompt or prompt in ("-i", "-v") or _is_upload_request(prompt)
+    if (not prompt or prompt in ("-i", "-v") or _normalize_flag_token(prompt) in ("-gif", "--gif")
+            or _is_upload_request(prompt)
             or any(_normalize_flag_token(token) == "--modal" for token in prompt.split())):
         if not params.get("trigger_id"):
             return _json_response("Slack did not include a trigger_id; run /slop-bot again to open the form.")
