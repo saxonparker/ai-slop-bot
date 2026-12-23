@@ -22,6 +22,7 @@ _LONG_FLAGS = {
     "--pay",
     "--pay-test",
     "--upload",
+    "--gif",
     "--edit",
     "--edit-video",
     "--extend-video",
@@ -69,6 +70,8 @@ class ParsedCommand:
     usage: bool = False
     report: bool = False
     gallery: bool = False
+    gif: bool = False  # Image mode, animated
+    gif_duration: int | None = None
     video_duration: int | None = None
     video_resolution: str | None = None
     resolution_error: str | None = None
@@ -92,6 +95,8 @@ def parse_command(input_str: str) -> ParsedCommand:
     """
     tokens = input_str.split()
     image_mode = False
+    gif_mode = False
+    gif_duration = None
     video_mode = False
     video_duration = None
     video_resolution = None
@@ -125,6 +130,11 @@ def parse_command(input_str: str) -> ParsedCommand:
         lower = _normalize_flag_token(token)
         if lower == "-i":
             image_mode = True
+        elif lower in ("-gif", "--gif"):
+            image_mode = gif_mode = True
+            if i + 1 < len(tokens) and tokens[i + 1].isdecimal():
+                i += 1
+                gif_duration = int(tokens[i])
         elif lower == "-v":
             video_mode = True
             if i + 1 < len(tokens) and tokens[i + 1].isdigit():
@@ -255,7 +265,7 @@ def parse_command(input_str: str) -> ParsedCommand:
     if len(search_modes) > 1:
         search_error = "Use -s to require web search or -t for no web search, not both."
     elif search_modes and mode != "text":
-        search_error = "-s and -t apply to text replies; remove them when using -i or -v."
+        search_error = "-s and -t apply to text replies; remove them when using -i, --gif, or -v."
     elif search_mode == "required" and (emoji_mode or bufo_mode):
         search_error = "-s needs a text reply with source links; remove -e or -bufo."
     elif emoji_mode or bufo_mode:
@@ -273,6 +283,8 @@ def parse_command(input_str: str) -> ParsedCommand:
         usage=usage_mode,
         report=report_mode,
         gallery=gallery_mode,
+        gif=gif_mode,
+        gif_duration=gif_duration,
         video_duration=video_duration,
         video_resolution=video_resolution,
         resolution_error=resolution_error,
@@ -306,6 +318,7 @@ def parse_generation_form(request: dict) -> ParsedCommand:
         backend_override=request["backend"], potato_mode=request.get("potato", False),
         emoji_mode=output == "emoji", bufo_mode=output == "bufo",
         search_mode=request.get("search", "off"),
+        gif=request.get("gif", False), gif_duration=request.get("gif_duration"),
         video_duration=request.get("duration"), video_resolution=request.get("resolution"),
         video_op=request.get("video_op"), video_source_url=request.get("video_url"),
         voices=request.get("voices", []),
@@ -328,6 +341,8 @@ def apply_defaults(parsed: ParsedCommand, saved: dict, *, has_references: bool =
     if parsed.mode == "text" and parsed.search_mode == "auto":
         # Gemini cannot search in Slack; like the form, an unchosen mode turns off.
         changes["search_mode"] = "off" if backend == "gemini" else saved.get("text_search", "auto")
+    if parsed.gif and parsed.gif_duration is None:
+        changes["gif_duration"] = int(user_defaults.resolve("gif_duration", saved))
     if parsed.mode == "video" and backend in ("grok", "gemini"):
         duration = saved.get(f"{backend}_video_duration")
         if not parsed.video_duration and duration:

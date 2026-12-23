@@ -17,6 +17,7 @@ SOURCE_VIDEO_PREFIX = "source-videos"
 MANIFEST_KEY = "dalle/manifest.json"
 CONTENT_TYPES = {
     "jpeg": "image/jpeg",
+    "gif": "image/gif",
     "mp4": "video/mp4",
     "mov": "video/quicktime",
     "webm": "video/webm",

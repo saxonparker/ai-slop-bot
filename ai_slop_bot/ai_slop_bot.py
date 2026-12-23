@@ -10,6 +10,7 @@ import budget
 import bufo
 import conversations
 import emoji_maker
+import gif_maker
 import hall_of_fame
 import image_upload
 import media_refs
@@ -102,6 +103,10 @@ def ai_slop_bot(event, _):
             return
         if bufo_error:
             _post_rejection(response_url, bufo_error, message)
+            return
+        gif_error = _validate_gif(parsed)
+        if gif_error:
+            _post_rejection(response_url, gif_error, message)
             return
         resolution_error = _validate_video_resolution(parsed)
         if resolution_error:
@@ -272,7 +277,8 @@ def ai_slop_bot(event, _):
 
         if parsed.mode == "image":
             prompt = prompts.sanitize_prompt(parsed.prompt_text, user, parsed.potato_mode)
-            print(f"GENERATE IMAGE: {prompt}")
+            print(f"GENERATE {'GIF' if parsed.gif else 'IMAGE'}: {prompt}")
+            provider_prompt = gif_maker.sheet_prompt(prompt) if parsed.gif else prompt
             backend = _backend_for_mode("image", parsed.backend_override)
             provider = providers.get_image_provider(parsed.backend_override)
             references = media_refs.resolve_reference_images(reference_refs)
@@ -284,11 +290,13 @@ def ai_slop_bot(event, _):
                 cost_estimate=_failure_cost_estimate(
                     "image", backend, reference_count=len(references),
                 ),
-                call=lambda: provider.generate(prompt, references=references),
+                call=lambda: provider.generate(provider_prompt, references=references),
             )
             usage.record_usage(user, result)
             print("GENERATE IMAGE COMPLETE")
-            url = image_upload.upload_to_s3(prompt, result.content,
+            # The provider's sheet is already paid for and recorded if slicing fails.
+            content = gif_maker.render(result.content, parsed.gif_duration) if parsed.gif else result.content
+            url = image_upload.upload_to_s3(prompt, content, extension="gif" if parsed.gif else "jpeg",
                                           user=user, channel=channel_name,
                                           model=result.model)
             print(f"UPLOAD URL {url}")
@@ -638,7 +646,7 @@ def _validate_bufo_mode(parsed) -> str | None:
 
     conflicts = []
     if parsed.mode == "image":
-        conflicts.append("-i")
+        conflicts.append("--gif" if parsed.gif else "-i")
     elif parsed.mode == "video":
         conflicts.append("-v")
 
@@ -649,6 +657,18 @@ def _validate_bufo_mode(parsed) -> str | None:
         f"-bufo cannot be combined with {', '.join(conflicts)}: "
         "bufo mode is single-shot text-only."
     )
+
+
+def _validate_gif(parsed) -> str | None:
+    """Return a user-facing error when --gif is combined with video or has an unsupported length."""
+    if not parsed.gif:
+        return None
+    if parsed.mode == "video":
+        return "--gif cannot be combined with -v, --edit-video, or --extend-video."
+    if str(parsed.gif_duration) not in user_defaults.OPTIONS["gif_duration"]:
+        return ("GIFs can be 1 to 6 seconds long, for example /slop-bot --gif 3 a corgi surfing. "
+                "A number right after --gif sets the length.")
+    return None
 
 
 def _validate_video_resolution(parsed) -> str | None:
@@ -681,7 +701,7 @@ def _validate_media_references(parsed, source_ref, reference_refs) -> str | None
     if not has_references:
         return None
     if parsed.mode == "text":
-        return "Reference images can only be used with -i or -v."
+        return "Reference images can only be used with -i, --gif, or -v."
     if parsed.mode == "image":
         if source_ref:
             return "--start can only be used with -v."
@@ -690,7 +710,7 @@ def _validate_media_references(parsed, source_ref, reference_refs) -> str | None
         return None
     if parsed.mode == "video":
         if any(ref.role == "edit" for ref in reference_refs):
-            return "--edit can only be used with -i."
+            return "--edit can only be used with -i or --gif."
         if source_ref and reference_refs:
             return "--start cannot be combined with --ref for a video request."
         if len(reference_refs) > 7:
@@ -731,6 +751,9 @@ def main():
         print(bufo.sanitize_bufo_output(result.content, set(names)))
         return
 
+    gif_error = _validate_gif(parsed)
+    if gif_error:
+        raise SystemExit(gif_error)
     resolution_error = _validate_video_resolution(parsed)
     if resolution_error:
         raise SystemExit(resolution_error)
@@ -766,10 +789,11 @@ def main():
         provider = providers.get_image_provider(parsed.backend_override)
         _source_ref, reference_refs = _collect_media_references(parsed, [])
         references = media_refs.resolve_reference_images(reference_refs)
-        result = provider.generate(prompt, references=references)
-        outfile = "/tmp/claude-1000/ai_slop_output.png"
+        result = provider.generate(gif_maker.sheet_prompt(prompt) if parsed.gif else prompt, references=references)
+        content = gif_maker.render(result.content, parsed.gif_duration) if parsed.gif else result.content
+        outfile = f"/tmp/claude-1000/ai_slop_output.{'gif' if parsed.gif else 'png'}"
         with open(outfile, "wb") as f:
-            f.write(result.content)
+            f.write(content)
         print(f"Image saved to {outfile}")
     else:
         system = prompts.get_system_message("cli", parsed.potato_mode)

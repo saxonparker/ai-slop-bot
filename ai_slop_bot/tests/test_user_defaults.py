@@ -73,7 +73,7 @@ def test_service_defaults_follow_deployment_settings(monkeypatch):
     for name in ("TEXT_BACKEND", "IMAGE_BACKEND", "VIDEO_BACKEND", "VIDEO_DURATION", "VIDEO_RESOLUTION"):
         monkeypatch.delenv(name, raising=False)
     assert [user_defaults.service_default(key) for key in user_defaults.OPTIONS] == [
-        "openai", "auto", "grok", "grok", "10", "8", "1080p",
+        "openai", "auto", "grok", "4", "grok", "10", "8", "1080p",
     ]
     monkeypatch.setenv("TEXT_BACKEND", "anthropic")
     monkeypatch.setenv("IMAGE_BACKEND", "not-a-provider")

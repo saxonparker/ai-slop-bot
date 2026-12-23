@@ -25,6 +25,8 @@ BACKENDS = {
     "image": {"grok": "Grok", "gemini": "Gemini", "openai": "OpenAI"},
     "video": {"grok": "Grok", "gemini": "Gemini / Veo"},
 }
+IMAGE_FORMATS = {"still": "Still image", "gif": "Animated GIF"}
+GIF_DURATIONS = {"1": "1 second", **{str(seconds): f"{seconds} seconds" for seconds in range(2, 7)}}
 SEARCH_MODES = {"auto": "Auto", "required": "Required", "off": "Off"}
 RESOLUTIONS = {
     "480p": "480p — $0.08 / second", "720p": "720p — $0.14 / second",
@@ -40,7 +42,7 @@ PRESET_VOICES = {
     "sirius": "M", "ursa": "F", "zagan": "M", "zenith": "M",
 }
 FIELDS = {
-    "backend", "output", "search", "potato", "image_op", "video_op",
+    "backend", "output", "search", "potato", "image_op", "image_format", "gif_duration", "video_op",
     "duration", "resolution", "role", "urls", "video_url", "voices", "custom_voices",
 }
 
@@ -118,6 +120,7 @@ def _defaults(mode, saved=None, backend=None):
     return {
         "backend": backend, "output": "normal", "search": user_defaults.resolve("text_search", saved),
         "potato": [], "image_op": "generate", "video_op": "generate", "role": "start",
+        "image_format": "still", "gif_duration": user_defaults.resolve("gif_duration", saved),
         "duration": _duration(backend, saved), "resolution": user_defaults.resolve("video_resolution", saved),
         "urls": "", "video_url": "", "voices": [], "custom_voices": "",
         "images": [], "videos": [],
@@ -130,6 +133,8 @@ def _normalize(mode, draft, saved=None):
         draft["backend"] = _defaults(mode, saved)["backend"]
     if mode == "text" and (draft["backend"] == "gemini" or draft["output"] != "normal"):
         draft["search"] = "off"
+    if mode == "image" and draft["gif_duration"] not in GIF_DURATIONS:
+        draft["gif_duration"] = str(min(max(int(draft["gif_duration"]), 1), 6))
     if mode == "video":
         if draft["backend"] == "gemini":
             draft["video_op"] = "generate"
@@ -208,6 +213,13 @@ def build_view(metadata, prompt="", *, notice=""):
         blocks.append(_input(mode, "image_op", "Operation", _select("image_op", {
             "generate": "Generate", "edit": "Edit an image",
         }, draft["image_op"]), dynamic=True))
+        blocks.append(_input(mode, "image_format", "Format",
+                             _select("image_format", IMAGE_FORMATS, draft["image_format"]), dynamic=True))
+        if draft["image_format"] == "gif":
+            blocks.append(_input(mode, "gif_duration", "GIF length",
+                                 _select("gif_duration", GIF_DURATIONS, draft["gif_duration"])))
+            blocks.append(_note("Every GIF has 16 frames and costs the same as one image. "
+                                "Shorter GIFs play faster and look smoother."))
         blocks.extend(_image_inputs(metadata, 3))
     else:
         blocks.extend(_video_inputs(metadata))
@@ -444,6 +456,13 @@ def submission(view, response_urls=None):
         references, source_video = _validate_media(mode, draft, request, error)
         if mode == "video":
             _validate_video(draft, request, error)
+        elif draft["image_format"] == "gif":
+            if draft["gif_duration"] not in GIF_DURATIONS:
+                error("gif_duration", "Choose one of the listed lengths.")
+            else:
+                request.update(gif=True, gif_duration=int(draft["gif_duration"]))
+        elif draft["image_format"] != "still":
+            error("image_format", "Choose a supported format.")
     if errors:
         return errors, None
     response_url, channel_id = delivery
@@ -542,6 +561,11 @@ def command_options(prompt, normalize_flag):
             pass
         elif flag == "-i":
             options["mode"] = "image"
+        elif flag in ("-gif", "--gif"):
+            options.update(mode="image", image_format="gif")
+            if following.isdecimal():
+                options["gif_duration"] = following
+                index += 1
         elif flag == "-v":
             options["mode"] = "video"
             if following.isdigit():
@@ -620,6 +644,8 @@ def _generation_options(generation, references):
     options["urls"] = "\n".join(reference["value"] for reference in references if reference["source"] == "url")
     if mode == "image":
         options["image_op"] = "edit" if references else "generate"
+        if generation.get("gif"):
+            options.update(image_format="gif", gif_duration=str(generation["gif_duration"]))
         return options
     voices = generation.get("voices") or []
     options.update(
@@ -642,6 +668,7 @@ DEFAULT_SECTIONS = (
     )),
     ("Image", "", (
         ("image_backend", "Provider", BACKENDS["image"]),
+        ("gif_duration", "GIF length", GIF_DURATIONS),
     )),
     ("Video", "Each duration applies to its provider. Grok resolution applies to new videos; "
               "references and voices cap it at 720p, and loose references cap duration at 10 seconds.", (
